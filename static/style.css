@@ -123,3 +123,27 @@ dialog h2 { margin: 0; }
 .cal-cours .badge { margin-top: 3px; font-size: .7rem; padding: 1px 7px; }
 label.case { flex-direction: row; align-items: center; gap: 8px; color: var(--texte); }
 .cal-t { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* ---------------------------------------------------------------- appel */
+.lecteur-etat { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: .9rem; color: var(--doux); }
+.lecteur-etat .pastille { width: 10px; height: 10px; border-radius: 50%; background: var(--neutre); flex: none; }
+.lecteur-etat.ok .pastille { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-fond); }
+.lecteur-etat.ko .pastille { background: var(--ko); box-shadow: 0 0 0 3px var(--ko-fond); }
+.carte.encours { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+  border-color: var(--ok); background: var(--ok-fond); }
+.appel-tete { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; justify-content: space-between; }
+.appel-tete h1 { margin-bottom: 0; }
+.appel-banniere { margin: 12px 0; padding: 22px 16px; border-radius: 12px; text-align: center; font-size: 1.4rem; font-weight: 700; }
+.appel-banniere.actif { background: var(--ok-fond); color: var(--ok); border: 2px solid var(--ok); }
+.appel-banniere.alerte { background: var(--ko-fond); color: var(--ko); border: 2px solid var(--ko); }
+.appel-banniere.ferme { background: var(--neutre-fond); color: var(--neutre); border: 2px solid var(--bord); }
+.appel-grille { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; }
+.appel-grille .carte { margin: 0; }
+@media (max-width: 800px) { .appel-grille { grid-template-columns: 1fr; } }
+.fil { list-style: none; margin: 0; padding: 0; }
+.fil li { padding: 8px 10px; border-left: 3px solid var(--bord); margin-bottom: 6px; border-radius: 4px; background: var(--fond); }
+.fil li.fil-present { border-left-color: var(--ok); }
+.fil li.fil-retard { border-left-color: var(--warn); }
+.fil li.fil-inconnu, .fil li.fil-refus { border-left-color: var(--ko); }
+.fil li.nouveau { font-weight: 600; }
+.fil-h { color: var(--doux); font-variant-numeric: tabular-nums; margin-right: 8px; font-weight: 400; }

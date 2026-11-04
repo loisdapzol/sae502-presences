@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block titre %}Appel{% endblock %}
+{% block contenu %}
+<h1>Appel</h1>
+<p class="lecteur-etat {{ 'ok' if lecteur.connecte else 'ko' }}">
+  <span class="pastille"></span> Lecteur d'empreintes : {{ lecteur.message }}
+</p>
+{% if actif %}
+<section class="carte encours">
+  <div>
+    <b>Appel en cours</b> · {{ actif.intitule or 'Cours' }} · {{ actif.salle }} · {{ actif.debut|heure }}–{{ actif.fin|heure }}
+    <span class="aide">(lancé par {{ actif.ouvert_par }} à {{ actif.ouvert_le|heure }})</span>
+  </div>
+  <a class="bouton" href="{{ url_for('appel_direct', sid=actif.seance_id) }}">Voir l'appel en direct</a>
+</section>
+{% endif %}
+<section class="carte">
+  <h2>Cours d'aujourd'hui</h2>
+  {% if lignes %}
+  <div class="defile"><table>
+    <thead><tr><th>Horaire</th><th>Cours</th><th>Salle</th><th>Groupes</th><th>Enseignant</th>
+      <th class="num">Présents</th><th></th></tr></thead>
+    <tbody>
+    {% for l in lignes %}{% set s = l.s %}
+      <tr>
+        <td>{{ s.debut|heure }}–{{ s.fin|heure }}</td>
+        <td>{{ s.intitule or 'Cours' }}</td><td>{{ s.salle }}</td><td>{{ s.groupe or 'Tous' }}</td>
+        <td>{{ s.enseignant or '—' }}</td>
+        <td class="num">{{ l.n.present + l.n.retard }}</td>
+        <td>
+          {% if actif and actif.seance_id == s.id %}
+            <a class="bouton" href="{{ url_for('appel_direct', sid=s.id) }}">En cours</a>
+          {% elif l.termine %}
+            <span class="aide">Terminé</span>
+          {% else %}
+            <form method="post" action="{{ url_for('appel_ouvrir', sid=s.id) }}" class="inline">
+              <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+              <button type="submit">Démarrer l'appel</button>
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <p class="aide">Aucun cours aujourd'hui. Les cours viennent du calendrier (ou de l'import ADE).</p>
+  {% endif %}
+</section>
+{% endblock %}

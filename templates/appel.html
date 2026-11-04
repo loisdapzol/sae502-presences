@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block titre %}Appel en direct{% endblock %}
+{% block contenu %}
+<p><a href="{{ url_for('appel_liste') }}">← Cours du jour</a></p>
+<div class="appel-tete">
+  <div>
+    <h1>{{ s.intitule or 'Cours' }}</h1>
+    <p class="aide">{{ s.debut|date }} · {{ s.debut|heure }}–{{ s.fin|heure }} · {{ s.salle }} · groupes {{ s.groupe or 'tous' }}</p>
+  </div>
+  <form method="post" action="{{ url_for('appel_fermer', sid=s.id) }}" id="form-fermer">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <button type="submit" class="danger">Terminer l'appel</button>
+  </form>
+</div>
+
+<div id="appel" data-etat="{{ url_for('appel_etat', sid=s.id) }}">
+  <div class="appel-banniere" id="banniere">Chargement…</div>
+  <p class="lecteur-etat" id="lecteur"><span class="pastille"></span> <span id="lecteur-msg"></span></p>
+  <div class="chiffres">
+    <div><b id="n-present">0</b> présents</div>
+    <div><b id="n-retard">0</b> retards</div>
+    <div><b id="n-attente">0</b> pas encore pointés</div>
+    <div><b id="n-justifie">0</b> justifiés</div>
+  </div>
+  <div class="appel-grille">
+    <section class="carte">
+      <h2>Étudiants attendus</h2>
+      <div class="defile"><table>
+        <thead><tr><th>Étudiant</th><th>Groupe</th><th>Statut</th><th>Heure</th></tr></thead>
+        <tbody id="liste"></tbody>
+      </table></div>
+    </section>
+    <section class="carte">
+      <h2>Dernières lectures</h2>
+      <ul class="fil" id="fil"><li class="aide">Aucune lecture pour l'instant.</li></ul>
+    </section>
+  </div>
+</div>
+<script src="{{ url_for('static', filename='appel.js') }}"></script>
+{% endblock %}

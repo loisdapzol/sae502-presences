@@ -13,11 +13,15 @@
   <nav>
     {% if session.role == 'admin' %}
       <a href="{{ url_for('admin_calendrier') }}">Calendrier</a>
+      <a href="{{ url_for('appel_liste') }}">Appel</a>
       <a href="{{ url_for('admin_seances') }}">Séances</a>
       <a href="{{ url_for('admin_etudiants') }}">Étudiants</a>
       <a href="{{ url_for('admin_groupes') }}">Groupes</a>
+      <a href="{{ url_for('admin_comptes') }}">Comptes</a>
       <a href="{{ url_for('admin_import') }}">Import ADE</a>
       <a href="{{ url_for('admin_journal') }}">Journal</a>
+    {% elif session.role == 'enseignant' %}
+      <a href="{{ url_for('appel_liste') }}">Appel</a>
     {% else %}
       <a href="{{ url_for('etudiant_calendrier') }}">Emploi du temps</a>
       <a href="{{ url_for('etudiant_accueil') }}">Mes présences</a>

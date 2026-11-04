@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block titre %}Comptes{% endblock %}
+{% block contenu %}
+<h1>Comptes enseignants et administrateurs</h1>
+<p class="aide">Un enseignant peut seulement lancer et suivre l'appel de ses cours. Les comptes étudiants se créent dans la page Étudiants.</p>
+<section class="carte">
+  <h2>Nouveau compte</h2>
+  <form method="post" class="grille">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <label>Identifiant <input name="identifiant" required maxlength="40"></label>
+    <label>Mot de passe <input name="mot_de_passe" type="password" minlength="8" autocomplete="new-password" required></label>
+    <label>Rôle
+      <select name="role"><option value="enseignant">Enseignant</option><option value="admin">Administrateur</option></select>
+    </label>
+    <button type="submit">Créer</button>
+  </form>
+</section>
+<section class="carte">
+  <div class="defile"><table>
+    <thead><tr><th>Identifiant</th><th>Rôle</th><th>Mot de passe</th></tr></thead>
+    <tbody>
+    {% for c in comptes %}
+      <tr>
+        <td><b>{{ c.identifiant }}</b></td>
+        <td>{{ 'Administrateur' if c.role == 'admin' else 'Enseignant' }}</td>
+        <td>
+          <form method="post" action="{{ url_for('admin_compte_mdp', uid=c.id) }}" class="ligne">
+            <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+            <input name="mot_de_passe" type="password" minlength="8" placeholder="Nouveau mot de passe" autocomplete="new-password" required>
+            <button type="submit">Réinitialiser</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endblock %}

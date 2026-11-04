@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS utilisateur (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   identifiant TEXT UNIQUE NOT NULL,
   mot_de_passe TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('admin', 'etudiant')),
+  role TEXT NOT NULL CHECK (role IN ('admin', 'enseignant', 'etudiant')),
   etudiant_id INTEGER UNIQUE REFERENCES etudiant(id)
 );
 CREATE TABLE IF NOT EXISTS journal (
@@ -105,6 +105,43 @@ CREATE TABLE IF NOT EXISTS groupe (
   nom TEXT PRIMARY KEY,
   parent TEXT REFERENCES groupe(nom)
 );
+CREATE TABLE IF NOT EXISTS appel (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  seance_id INTEGER NOT NULL REFERENCES seance(id),
+  ouvert_par TEXT NOT NULL,
+  ouvert_le TEXT NOT NULL,
+  ferme_le TEXT,
+  ferme_par TEXT,
+  actif INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS lecteur_etat (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  maj TEXT NOT NULL,
+  connecte INTEGER NOT NULL,
+  message TEXT
+);
+CREATE TABLE IF NOT EXISTS lecteur_evenement (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  horodatage TEXT NOT NULL,
+  seance_id INTEGER,
+  etudiant_id INTEGER,
+  type TEXT NOT NULL,
+  message TEXT NOT NULL
+);
+"""
+
+MIGRATION_UTILISATEUR = """
+CREATE TABLE utilisateur_v2 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  identifiant TEXT UNIQUE NOT NULL,
+  mot_de_passe TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('admin', 'enseignant', 'etudiant')),
+  etudiant_id INTEGER UNIQUE REFERENCES etudiant(id)
+);
+INSERT INTO utilisateur_v2 (id, identifiant, mot_de_passe, role, etudiant_id)
+  SELECT id, identifiant, mot_de_passe, role, etudiant_id FROM utilisateur;
+DROP TABLE utilisateur;
+ALTER TABLE utilisateur_v2 RENAME TO utilisateur;
 """
 
 
@@ -113,8 +150,12 @@ def colonnes(conn, table):
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL")  # le site et le service lecteur écrivent en même temps
     conn.executescript(SCHEMA)
+    ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'utilisateur'").fetchone()[0]
+    if "enseignant" not in ddl:  # ancienne base : on ajoute le rôle enseignant
+        conn.executescript("BEGIN;" + MIGRATION_UTILISATEUR + "COMMIT;")
     for col in ("groupe", "intitule", "enseignant", "uid_ade"):
         if col not in colonnes(conn, "seance"):
             conn.execute(f"ALTER TABLE seance ADD COLUMN {col} TEXT")
@@ -130,7 +171,7 @@ def init_db():
 
 def db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
+        g.db = sqlite3.connect(DB_PATH, timeout=10)
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA foreign_keys = ON")
     return g.db
@@ -210,7 +251,8 @@ def connexion_requise(role=None):
         def enveloppe(*args, **kwargs):
             if "uid" not in session:
                 return redirect(url_for("login"))
-            if role and session.get("role") != role:
+            roles = (role,) if isinstance(role, str) else role
+            if role and session.get("role") not in roles:
                 abort(403)
             return vue(*args, **kwargs)
         return enveloppe
@@ -308,6 +350,8 @@ def accueil():
         return redirect(url_for("login"))
     if session.get("role") == "admin":
         return redirect(url_for("admin_calendrier"))
+    if session.get("role") == "enseignant":
+        return redirect(url_for("appel_liste"))
     return redirect(url_for("etudiant_calendrier"))
 
 
@@ -851,6 +895,152 @@ def api_seance(sid):
     db().commit()
     s = db().execute("SELECT * FROM seance WHERE id = ?", (sid,)).fetchone()
     return jsonify(seance_vers_json(s, nb))
+
+
+# ---------------------------------------------------------------- comptes administration / enseignants
+@app.route("/admin/comptes", methods=["GET", "POST"])
+@connexion_requise("admin")
+def admin_comptes():
+    if request.method == "POST":
+        ident = request.form.get("identifiant", "").strip()[:40]
+        mdp = request.form.get("mot_de_passe", "")
+        role = request.form.get("role", "")
+        if not ident or role not in ("enseignant", "admin"):
+            flash("Identifiant et rôle obligatoires.", "ko")
+        elif len(mdp) < MDP_MIN:
+            flash(f"Le mot de passe doit faire au moins {MDP_MIN} caractères.", "ko")
+        else:
+            try:
+                db().execute("INSERT INTO utilisateur (identifiant, mot_de_passe, role) VALUES (?,?,?)",
+                             (ident, generate_password_hash(mdp), role))
+                journaliser("creation_compte", f"{ident} ({role})")
+                db().commit()
+                flash(f"Compte {ident} ({role}) créé.", "ok")
+            except sqlite3.IntegrityError:
+                flash(f"L'identifiant {ident} est déjà pris.", "ko")
+        return redirect(url_for("admin_comptes"))
+    comptes = db().execute("SELECT * FROM utilisateur WHERE role != 'etudiant' ORDER BY role, identifiant").fetchall()
+    return render_template("admin_comptes.html", comptes=comptes)
+
+
+@app.route("/admin/comptes/<int:uid>/mot-de-passe", methods=["POST"])
+@connexion_requise("admin")
+def admin_compte_mdp(uid):
+    u = db().execute("SELECT * FROM utilisateur WHERE id = ? AND role != 'etudiant'", (uid,)).fetchone()
+    if u is None:
+        abort(404)
+    mdp = request.form.get("mot_de_passe", "")
+    if len(mdp) < MDP_MIN:
+        flash(f"Le mot de passe doit faire au moins {MDP_MIN} caractères.", "ko")
+    else:
+        db().execute("UPDATE utilisateur SET mot_de_passe = ? WHERE id = ?", (generate_password_hash(mdp), uid))
+        journaliser("reinitialisation_mot_de_passe", u["identifiant"])
+        db().commit()
+        flash(f"Mot de passe de {u['identifiant']} réinitialisé.", "ok")
+    return redirect(url_for("admin_comptes"))
+
+
+# ---------------------------------------------------------------- appel lancé par l'enseignant
+FERMETURE_AUTO = timedelta(minutes=15)   # l'appel se ferme seul 15 min après la fin du cours
+LECTEUR_HORS_LIGNE = 15                  # secondes sans nouvelles du service lecteur
+
+
+def fermer_appels_expires():
+    now = maintenant()
+    for a in db().execute("SELECT a.id, s.fin FROM appel a JOIN seance s ON s.id = a.seance_id "
+                          "WHERE a.actif = 1").fetchall():
+        if datetime.fromisoformat(a["fin"]) + FERMETURE_AUTO < now:
+            db().execute("UPDATE appel SET actif = 0, ferme_le = ?, ferme_par = 'automatique' WHERE id = ?",
+                         (now.isoformat(), a["id"]))
+    db().commit()
+
+
+def appel_actif():
+    return db().execute(
+        "SELECT a.*, s.intitule, s.salle, s.debut, s.fin FROM appel a JOIN seance s ON s.id = a.seance_id "
+        "WHERE a.actif = 1 ORDER BY a.id DESC LIMIT 1").fetchone()
+
+
+def etat_lecteur():
+    lec = db().execute("SELECT * FROM lecteur_etat WHERE id = 1").fetchone()
+    if lec is None:
+        return {"en_ligne": False, "connecte": False,
+                "message": "Le service lecteur n'a jamais démarré sur le Pi."}
+    age = (maintenant() - datetime.fromisoformat(lec["maj"])).total_seconds()
+    en_ligne = age < LECTEUR_HORS_LIGNE
+    return {"en_ligne": en_ligne, "connecte": en_ligne and bool(lec["connecte"]),
+            "message": lec["message"] if en_ligne else "Service lecteur arrêté sur le Pi."}
+
+
+@app.route("/appel")
+@connexion_requise(("admin", "enseignant"))
+def appel_liste():
+    fermer_appels_expires()
+    now = maintenant()
+    seances = db().execute("SELECT * FROM seance WHERE substr(debut, 1, 10) = ? ORDER BY debut",
+                           (now.date().isoformat(),)).fetchall()
+    lignes = [{"s": s, "termine": datetime.fromisoformat(s["fin"]) + FERMETURE_AUTO < now,
+               "n": compter(bilan_seance(s))} for s in seances]
+    return render_template("appel_liste.html", lignes=lignes, actif=appel_actif(), lecteur=etat_lecteur())
+
+
+@app.route("/appel/<int:sid>/ouvrir", methods=["POST"])
+@connexion_requise(("admin", "enseignant"))
+def appel_ouvrir(sid):
+    s = seance_ou_404(sid)
+    now = maintenant()
+    if datetime.fromisoformat(s["fin"]) + FERMETURE_AUTO < now:
+        flash("Ce cours est terminé : l'appel ne peut plus être lancé.", "ko")
+        return redirect(url_for("appel_liste"))
+    db().execute("UPDATE appel SET actif = 0, ferme_le = ?, ferme_par = ? WHERE actif = 1",
+                 (now.isoformat(), session["identifiant"]))
+    db().execute("INSERT INTO appel (seance_id, ouvert_par, ouvert_le, actif) VALUES (?,?,?,1)",
+                 (sid, session["identifiant"], now.isoformat()))
+    journaliser("ouverture_appel", f"séance {sid} {s['intitule'] or 'cours'} {s['salle']}")
+    db().commit()
+    return redirect(url_for("appel_direct", sid=sid))
+
+
+@app.route("/appel/<int:sid>/fermer", methods=["POST"])
+@connexion_requise(("admin", "enseignant"))
+def appel_fermer(sid):
+    seance_ou_404(sid)
+    db().execute("UPDATE appel SET actif = 0, ferme_le = ?, ferme_par = ? WHERE seance_id = ? AND actif = 1",
+                 (maintenant().isoformat(), session["identifiant"], sid))
+    journaliser("fermeture_appel", f"séance {sid}")
+    db().commit()
+    flash("Appel terminé.", "ok")
+    return redirect(url_for("appel_liste"))
+
+
+@app.route("/appel/<int:sid>")
+@connexion_requise(("admin", "enseignant"))
+def appel_direct(sid):
+    s = seance_ou_404(sid)
+    return render_template("appel.html", s=s)
+
+
+@app.route("/appel/<int:sid>/etat.json")
+@connexion_requise(("admin", "enseignant"))
+def appel_etat(sid):
+    s = seance_ou_404(sid)
+    fermer_appels_expires()
+    a = db().execute("SELECT * FROM appel WHERE seance_id = ? ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+    lignes = bilan_seance(s)
+    evenements = db().execute(
+        "SELECT * FROM lecteur_evenement WHERE seance_id = ? ORDER BY id DESC LIMIT 15", (sid,)).fetchall()
+    return jsonify(
+        actif=bool(a and a["actif"]),
+        ouvert_par=a["ouvert_par"] if a else None,
+        ouvert_le=fmt_heure(a["ouvert_le"]) if a else None,
+        lecteur=etat_lecteur(),
+        compteurs=compter(lignes),
+        lignes=[{"nom": l["etudiant"]["nom"], "prenom": l["etudiant"]["prenom"],
+                 "groupe": l["etudiant"]["groupe"], "statut": l["statut"],
+                 "libelle": LIBELLES[l["statut"]][0], "heure": l["heure"]} for l in lignes],
+        evenements=[{"heure": e["horodatage"][11:19], "type": e["type"], "message": e["message"]}
+                    for e in evenements],
+    )
 
 
 @app.route("/admin/journal")

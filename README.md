@@ -1,39 +1,59 @@
 # Plateforme de présences – SAÉ 502
 
-Interface web (Flask) branchée sur `presences.db`, la même base que `pointage.py`.
+Contrôle des présences par empreinte digitale pour l'IUT de La Réunion. Le Raspberry Pi sert
+uniquement de serveur : le site web et le lecteur d'empreintes tournent comme services et
+démarrent tout seuls au boot. Tout se pilote depuis le navigateur.
 
-- **Administration** : séances, liste des présents/retards/absents, correction avec motif obligatoire,
-  export CSV, étudiants et comptes, journal de toutes les actions.
-- **Calendrier** (admin) : cours à la semaine, création en glissant sur un créneau, déplacement et
-  changement de durée à la souris, répétition hebdomadaire, vue « comme TP1 ».
-- **Import ADE** : fichier .ics exporté d'ADE (intitulé, salle, groupes, enseignant), réimportable.
-- **Groupes** : TP1, TP2a, TP2b → TD1 ; TP3 → TD2 ; tout le monde → BUT RT3 (modifiable).
+## Comment se passe un cours
+
+1. L'enseignant se connecte au site, ouvre **Appel** et clique **Démarrer l'appel** sur son cours.
+2. Les étudiants posent leur doigt sur le lecteur : le pointage est enregistré directement
+   (présent, ou en retard après 10 minutes), et la page de l'enseignant se met à jour en direct.
+3. L'enseignant clique **Terminer l'appel** (sinon l'appel se ferme seul 15 min après la fin du cours).
+
+Un étudiant qui n'est pas dans un groupe du cours est refusé ; un doigt posé hors appel est ignoré.
+
+## Rôles
+
+- **Administration** : calendrier (glisser-déposer), import ADE (.ics), groupes TP/TD, étudiants,
+  comptes enseignants, corrections de présence avec motif, export CSV, journal.
+- **Enseignant** : lancer et suivre l'appel des cours du jour.
 - **Étudiant** : son emploi du temps (uniquement ses cours) et son historique de présences.
-- **pointage.py** : `python pointage.py <SALLE>` avec le nom ADE de la salle du lecteur.
 
-## Installation sur le Pi (dans ~/sae502)
+## Installation sur le Pi (une seule fois)
 
 ```bash
-cd ~/sae502 && source venv/bin/activate
-unzip -o plateforme-presences.zip
-pip install -r requirements.txt
-python creer_admin.py
-flask --app app run --host 0.0.0.0 --port 5000
+cd ~/sae502
+git init -b main
+git remote add origin https://github.com/loisdapzol/sae502-presences.git
+git fetch origin
+git checkout -f -B main --track origin/main
+python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt pyfingerprint
+python creer_admin.py            # si aucun compte administrateur n'existe encore
+bash installer_services.sh       # site + lecteur au démarrage du Pi
 ```
 
-Puis, depuis un PC du même réseau : `http://<adresse IP du Pi>:5000` (adresse : `hostname -I`).
+## Mise à jour
+
+```bash
+bash ~/sae502/maj.sh
+```
+
+## Dépannage
+
+- État des services : `systemctl --user status presences-web presences-lecteur`
+- Journal du lecteur en direct : `journalctl --user -u presences-lecteur -f`
+- Le lecteur utilise `/dev/ttyUSB0` (variable `LECTEUR_PORT` pour en changer).
 
 ## Sécurité en place
 
-- Mots de passe hachés (werkzeug), jamais stockés en clair.
-- Accès par rôle : un étudiant ne voit que ses propres présences.
-- Jeton CSRF sur tous les formulaires, cookie de session HttpOnly / SameSite.
+- Mots de passe hachés, accès par rôle, jeton CSRF, cookie de session HttpOnly / SameSite.
 - Blocage 5 minutes après 5 échecs de connexion sur un identifiant.
-- Journal horodaté : connexions, corrections, exports, comptes.
-- Export CSV protégé contre l'injection de formules.
+- Journal horodaté : connexions, appels, corrections, exports, comptes.
+- L'empreinte reste dans le capteur : la base ne stocke que son numéro de position.
+- `presences.db` et `.secret_key` ne sont jamais envoyés sur GitHub (`.gitignore`).
 
 ## Limites (prototype)
 
-- Serveur de développement Flask en HTTP : pour la mise en production, passer par HTTPS
-  (gunicorn + nginx) et une vraie base (MariaDB / PostgreSQL).
-- `.secret_key` et `presences.db` ne doivent jamais être mis dans Git.
+Serveur Flask en HTTP sur le réseau local : pour une mise en production, passer en HTTPS
+(gunicorn + nginx) et sur une base MariaDB / PostgreSQL.
