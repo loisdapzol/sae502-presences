@@ -1,0 +1,933 @@
+"""Plateforme de présences SAÉ 502 — accès administration et étudiants.
+
+Utilise la même base SQLite (presences.db) que pointage.py.
+Lancement : flask --app app run --host 0.0.0.0 --port 5000
+"""
+import csv
+import io
+import os
+import re
+import secrets
+import sqlite3
+import zlib
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+
+from flask import (Flask, Response, abort, flash, g, jsonify, redirect, render_template,
+                   request, session, url_for)
+from markupsafe import Markup, escape
+from werkzeug.security import check_password_hash, generate_password_hash
+
+try:
+    from zoneinfo import ZoneInfo
+    FUSEAU = ZoneInfo(os.environ.get("FUSEAU_PRESENCES", "Indian/Reunion"))
+except Exception:  # pas de base de fuseaux : La Réunion = UTC+4 toute l'année
+    ZoneInfo = None
+    FUSEAU = timezone(timedelta(hours=4))
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("PRESENCES_DB", os.path.join(BASE, "presences.db"))
+STATUTS = ["present", "retard", "absent", "justifie"]
+LIBELLES = {
+    "present": ("Présent", "ok"),
+    "retard": ("Retard", "warn"),
+    "absent": ("Absent", "ko"),
+    "justifie": ("Justifié", "info"),
+    "non_pointe": ("Non pointé", "neutre"),
+    "hors_seance": ("Hors séance", "neutre"),
+    "a_venir": ("À venir", "neutre"),
+}
+MDP_MIN = 8
+# Organisation de la promo (modifiable dans la page Groupes) : groupe → groupe parent.
+GROUPES_DEFAUT = [("BUT RT3", None), ("TD1", "BUT RT3"), ("TD2", "BUT RT3"),
+                  ("TP1", "TD1"), ("TP2a", "TD1"), ("TP2b", "TD1"), ("TP3", "TD2")]
+
+
+# ---------------------------------------------------------------- config
+def charger_cle():
+    chemin = os.path.join(BASE, ".secret_key")
+    if not os.path.exists(chemin):
+        fd = os.open(chemin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(secrets.token_hex(32))
+    with open(chemin) as fh:
+        return fh.read().strip()
+
+
+app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=charger_cle(),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=2),
+    MAX_CONTENT_LENGTH=5 * 1024 * 1024,
+)
+
+
+# ---------------------------------------------------------------- base de données
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS etudiant (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  nom TEXT NOT NULL,
+  prenom TEXT NOT NULL,
+  groupe TEXT,
+  empreinte_id INTEGER UNIQUE NOT NULL
+);
+CREATE TABLE IF NOT EXISTS seance (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  salle TEXT NOT NULL,
+  debut TEXT NOT NULL,
+  fin TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pointage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  etudiant_id INTEGER NOT NULL REFERENCES etudiant(id),
+  seance_id INTEGER REFERENCES seance(id),
+  salle TEXT NOT NULL,
+  horodatage TEXT NOT NULL,
+  statut TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS utilisateur (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  identifiant TEXT UNIQUE NOT NULL,
+  mot_de_passe TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('admin', 'etudiant')),
+  etudiant_id INTEGER UNIQUE REFERENCES etudiant(id)
+);
+CREATE TABLE IF NOT EXISTS journal (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  horodatage TEXT NOT NULL,
+  utilisateur TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT
+);
+CREATE TABLE IF NOT EXISTS groupe (
+  nom TEXT PRIMARY KEY,
+  parent TEXT REFERENCES groupe(nom)
+);
+"""
+
+
+def colonnes(conn, table):
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.executescript(SCHEMA)
+    for col in ("groupe", "intitule", "enseignant", "uid_ade"):
+        if col not in colonnes(conn, "seance"):
+            conn.execute(f"ALTER TABLE seance ADD COLUMN {col} TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_seance_uid ON seance(uid_ade)")
+    for col in ("motif", "corrige_par"):
+        if col not in colonnes(conn, "pointage"):
+            conn.execute(f"ALTER TABLE pointage ADD COLUMN {col} TEXT")
+    if conn.execute("SELECT COUNT(*) FROM groupe").fetchone()[0] == 0:
+        conn.executemany("INSERT INTO groupe (nom, parent) VALUES (?, ?)", GROUPES_DEFAUT)
+    conn.commit()
+    conn.close()
+
+
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
+    return g.db
+
+
+@app.teardown_appcontext
+def fermer_db(_exc):
+    conn = g.pop("db", None)
+    if conn is not None:
+        conn.close()
+
+
+def maintenant():
+    return datetime.now().replace(microsecond=0)
+
+
+def journaliser(action, detail=""):
+    db().execute(
+        "INSERT INTO journal (horodatage, utilisateur, action, detail) VALUES (?,?,?,?)",
+        (maintenant().isoformat(), session.get("identifiant", "?"), action, detail),
+    )
+
+
+# ---------------------------------------------------------------- groupes
+def parents():
+    if "parents" not in g:
+        g.parents = {r["nom"]: r["parent"] for r in db().execute("SELECT nom, parent FROM groupe")}
+    return g.parents
+
+
+def ancetres(groupe):
+    """Le groupe et tous ceux qui le contiennent : TP1 → {TP1, TD1, BUT RT3}."""
+    vus, courant = set(), groupe
+    while courant and courant not in vus:
+        vus.add(courant)
+        courant = parents().get(courant)
+    return vus
+
+
+def groupes_de(s):
+    return [x.strip() for x in (s["groupe"] or "").split(",") if x.strip()]
+
+
+def normaliser_groupes(texte_groupes):
+    liste = [x.strip() for x in (texte_groupes or "").split(",") if x.strip()]
+    return ", ".join(dict.fromkeys(liste)) or None
+
+
+def concerne(s, groupe_etudiant):
+    """Un cours sans groupe concerne tout le monde ; sinon il faut un groupe en commun."""
+    gs = groupes_de(s)
+    return not gs or bool(set(gs) & ancetres(groupe_etudiant))
+
+
+def liste_groupes():
+    return [r["nom"] for r in db().execute("SELECT nom FROM groupe ORDER BY nom")]
+
+
+# ---------------------------------------------------------------- sécurité
+def csrf_token():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_hex(16)
+    return session["csrf"]
+
+
+@app.before_request
+def verifier_csrf():
+    if request.method in ("POST", "PATCH", "PUT", "DELETE"):
+        jeton = request.form.get("csrf") or request.headers.get("X-CSRF-Token", "")
+        if not jeton or not secrets.compare_digest(jeton, session.get("csrf", "")):
+            abort(400, "Jeton CSRF invalide, recharge la page.")
+
+
+def connexion_requise(role=None):
+    def deco(vue):
+        @wraps(vue)
+        def enveloppe(*args, **kwargs):
+            if "uid" not in session:
+                return redirect(url_for("login"))
+            if role and session.get("role") != role:
+                abort(403)
+            return vue(*args, **kwargs)
+        return enveloppe
+    return deco
+
+
+# Limitation simple des essais de connexion (en mémoire) : 5 échecs → 5 min de blocage.
+ECHECS = {}
+HASH_LEURRE = generate_password_hash(secrets.token_hex(8))
+
+
+def est_bloque(ident):
+    nb, jusqua = ECHECS.get(ident, (0, None))
+    if jusqua and maintenant() >= jusqua:
+        ECHECS.pop(ident, None)
+        return False
+    return bool(jusqua)
+
+
+def noter_echec(ident):
+    nb, _ = ECHECS.get(ident, (0, None))
+    nb += 1
+    ECHECS[ident] = (nb, maintenant() + timedelta(minutes=5) if nb >= 5 else None)
+
+
+# ---------------------------------------------------------------- outils d'affichage
+def badge(statut):
+    libelle, classe = LIBELLES.get(statut, (statut, "neutre"))
+    return Markup(f'<span class="badge {classe}">{escape(libelle)}</span>')
+
+
+def fmt_date(iso):
+    try:
+        return datetime.fromisoformat(iso).strftime("%d/%m/%Y")
+    except (TypeError, ValueError):
+        return iso or ""
+
+
+def fmt_heure(iso):
+    try:
+        return datetime.fromisoformat(iso).strftime("%H:%M")
+    except (TypeError, ValueError):
+        return ""
+
+
+app.jinja_env.globals.update(csrf_token=csrf_token, badge=badge, statuts=STATUTS, libelles=LIBELLES)
+app.jinja_env.filters.update(date=fmt_date, heure=fmt_heure)
+
+
+def statut_etudiant(s, p, now):
+    if p:
+        return p["statut"]
+    if datetime.fromisoformat(s["debut"]) > now:
+        return "a_venir"
+    if datetime.fromisoformat(s["fin"]) >= now:
+        return "non_pointe"
+    return "absent"
+
+
+def bilan_seance(s):
+    """Une ligne par étudiant attendu (ou ayant pointé) avec son statut."""
+    pointages = {p["etudiant_id"]: p for p in
+                 db().execute("SELECT * FROM pointage WHERE seance_id = ?", (s["id"],))}
+    etudiants = [e for e in db().execute("SELECT * FROM etudiant ORDER BY nom, prenom")
+                 if e["id"] in pointages or concerne(s, e["groupe"])]
+    now = maintenant()
+    lignes = []
+    for e in etudiants:
+        p = pointages.get(e["id"])
+        statut = statut_etudiant(s, p, now)
+        if statut == "a_venir":
+            statut = "non_pointe"
+        lignes.append({
+            "etudiant": e,
+            "statut": statut,
+            "heure": fmt_heure(p["horodatage"]) if p and p["statut"] in ("present", "retard") else "",
+            "motif": (p["motif"] or "") if p else "",
+            "corrige_par": (p["corrige_par"] or "") if p else "",
+        })
+    return lignes
+
+
+def compter(lignes):
+    total = {"present": 0, "retard": 0, "absent": 0, "justifie": 0, "non_pointe": 0}
+    for l in lignes:
+        if l["statut"] in total:
+            total[l["statut"]] += 1
+    return total
+
+
+# ---------------------------------------------------------------- connexion
+@app.route("/")
+def accueil():
+    if "uid" not in session:
+        return redirect(url_for("login"))
+    if session.get("role") == "admin":
+        return redirect(url_for("admin_calendrier"))
+    return redirect(url_for("etudiant_calendrier"))
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        ident = request.form.get("identifiant", "").strip()
+        mdp = request.form.get("mot_de_passe", "")
+        if est_bloque(ident):
+            flash("Trop d'essais. Réessaie dans quelques minutes.", "ko")
+            return render_template("login.html"), 429
+        u = db().execute("SELECT * FROM utilisateur WHERE identifiant = ?", (ident,)).fetchone()
+        valide = check_password_hash(u["mot_de_passe"] if u else HASH_LEURRE, mdp)
+        if not (u and valide):
+            noter_echec(ident)
+            flash("Identifiant ou mot de passe incorrect.", "ko")
+            return render_template("login.html"), 401
+        ECHECS.pop(ident, None)
+        session.clear()
+        session.permanent = True
+        session.update(uid=u["id"], identifiant=u["identifiant"], role=u["role"],
+                       etudiant_id=u["etudiant_id"])
+        journaliser("connexion")
+        db().commit()
+        return redirect(url_for("accueil"))
+    return render_template("login.html")
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.route("/mot-de-passe", methods=["GET", "POST"])
+@connexion_requise()
+def mot_de_passe():
+    if request.method == "POST":
+        u = db().execute("SELECT * FROM utilisateur WHERE id = ?", (session["uid"],)).fetchone()
+        ancien = request.form.get("ancien", "")
+        nouveau = request.form.get("nouveau", "")
+        if not check_password_hash(u["mot_de_passe"], ancien):
+            flash("Ancien mot de passe incorrect.", "ko")
+        elif len(nouveau) < MDP_MIN:
+            flash(f"Le nouveau mot de passe doit faire au moins {MDP_MIN} caractères.", "ko")
+        elif nouveau != request.form.get("confirmation", ""):
+            flash("La confirmation ne correspond pas.", "ko")
+        else:
+            db().execute("UPDATE utilisateur SET mot_de_passe = ? WHERE id = ?",
+                         (generate_password_hash(nouveau), u["id"]))
+            journaliser("changement_mot_de_passe")
+            db().commit()
+            flash("Mot de passe modifié.", "ok")
+            return redirect(url_for("accueil"))
+    return render_template("mot_de_passe.html")
+
+
+# ---------------------------------------------------------------- créneaux (règles communes)
+PALETTE = ["#0b6e8a", "#7a4fb5", "#c0582c", "#2f8a4c", "#b0337a", "#5c6f1d", "#3d5ab8"]
+DUREE_MAX = timedelta(hours=12)
+
+
+def couleur_groupe(groupe_txt):
+    premier = (groupe_txt or "").split(",")[0].strip()
+    if not premier:
+        return "#5f6b7a"
+    return PALETTE[zlib.crc32(premier.encode()) % len(PALETTE)]
+
+
+def erreur_json(message, code=400):
+    return jsonify(erreur=message), code
+
+
+def lire_date(valeur):
+    try:
+        return datetime.fromisoformat(str(valeur)[:19])
+    except (TypeError, ValueError):
+        return None
+
+
+def conflit_salle(salle, debut, fin, exclure=None):
+    """Renvoie le cours qui occupe déjà la salle sur ce créneau, s'il y en a un."""
+    return db().execute(
+        "SELECT * FROM seance WHERE salle = ? AND id IS NOT ? AND debut < ? AND fin > ? LIMIT 1",
+        (salle, exclure, fin.isoformat(), debut.isoformat())).fetchone()
+
+
+def verifier_creneau(salle, debut, fin, exclure=None):
+    if not salle:
+        return "La salle est obligatoire."
+    if debut is None or fin is None:
+        return "Date ou heure invalide."
+    if fin <= debut:
+        return "L'heure de fin doit être après l'heure de début."
+    if fin - debut > DUREE_MAX:
+        return "Un cours ne peut pas dépasser 12 heures."
+    autre = conflit_salle(salle, debut, fin, exclure)
+    if autre:
+        return (f"La salle {salle} est déjà occupée le {fmt_date(autre['debut'])} "
+                f"de {fmt_heure(autre['debut'])} à {fmt_heure(autre['fin'])} "
+                f"({autre['intitule'] or 'cours'}).")
+    return None
+
+
+def seance_vers_json(s, nb_pointages=0, statut=None):
+    d = {
+        "id": s["id"], "intitule": s["intitule"], "salle": s["salle"], "groupe": s["groupe"],
+        "enseignant": s["enseignant"], "debut": s["debut"][:19], "fin": s["fin"][:19],
+        "couleur": couleur_groupe(s["groupe"]), "nb_pointages": nb_pointages,
+    }
+    if statut:
+        d["statut"], d["statut_libelle"] = statut, LIBELLES[statut][0]
+    return d
+
+
+def texte(data, cle, defaut=None, longueur=80):
+    v = data.get(cle, defaut)
+    v = "" if v is None else str(v)
+    return v.strip()[:longueur] or None
+
+
+def seances_entre(debut, fin):
+    return db().execute(
+        "SELECT s.*, (SELECT COUNT(*) FROM pointage p WHERE p.seance_id = s.id) AS nb "
+        "FROM seance s WHERE s.debut < ? AND s.fin > ? ORDER BY s.debut",
+        (fin.isoformat(), debut.isoformat())).fetchall()
+
+
+# ---------------------------------------------------------------- administration : séances
+@app.route("/admin", methods=["GET", "POST"])
+@connexion_requise("admin")
+def admin_seances():
+    if request.method == "POST":
+        f = request.form
+        try:
+            debut = datetime.fromisoformat(f"{f['date']}T{f['heure_debut']}")
+            fin = datetime.fromisoformat(f"{f['date']}T{f['heure_fin']}")
+        except (KeyError, ValueError):
+            flash("Date ou heures invalides.", "ko")
+            return redirect(url_for("admin_seances"))
+        salle = f.get("salle", "").strip()
+        probleme = verifier_creneau(salle, debut, fin)
+        if probleme:
+            flash(probleme, "ko")
+            return redirect(url_for("admin_seances"))
+        cur = db().execute(
+            "INSERT INTO seance (salle, debut, fin, groupe, intitule) VALUES (?,?,?,?,?)",
+            (salle, debut.isoformat(), fin.isoformat(),
+             normaliser_groupes(f.get("groupe")), f.get("intitule", "").strip() or None))
+        journaliser("creation_seance", f"séance {cur.lastrowid} {salle} {debut:%d/%m %H:%M}")
+        db().commit()
+        flash("Séance créée.", "ok")
+        return redirect(url_for("admin_seances"))
+
+    now = maintenant()
+    seances = db().execute(
+        "SELECT * FROM seance WHERE debut >= ? AND debut <= ? ORDER BY debut DESC",
+        ((now - timedelta(days=30)).isoformat(), now.replace(hour=23, minute=59).isoformat())).fetchall()
+    lignes = [{"s": s, "n": compter(bilan_seance(s))} for s in seances]
+    return render_template("admin_seances.html", lignes=lignes,
+                           aujourdhui=now.date().isoformat())
+
+
+def seance_ou_404(sid):
+    s = db().execute("SELECT * FROM seance WHERE id = ?", (sid,)).fetchone()
+    if s is None:
+        abort(404)
+    return s
+
+
+@app.route("/admin/seance/<int:sid>")
+@connexion_requise("admin")
+def admin_seance(sid):
+    s = seance_ou_404(sid)
+    lignes = bilan_seance(s)
+    return render_template("admin_seance.html", s=s, lignes=lignes, n=compter(lignes))
+
+
+@app.route("/admin/seance/<int:sid>/corriger", methods=["POST"])
+@connexion_requise("admin")
+def admin_corriger(sid):
+    s = seance_ou_404(sid)
+    try:
+        eid = int(request.form["etudiant_id"])
+    except (KeyError, ValueError):
+        abort(400)
+    statut = request.form.get("statut", "")
+    motif = request.form.get("motif", "").strip()
+    if statut not in STATUTS or not motif:
+        flash("Choisis un statut et indique un motif (obligatoire).", "ko")
+        return redirect(url_for("admin_seance", sid=sid))
+    e = db().execute("SELECT * FROM etudiant WHERE id = ?", (eid,)).fetchone()
+    if e is None:
+        abort(404)
+    p = db().execute("SELECT * FROM pointage WHERE seance_id = ? AND etudiant_id = ?",
+                     (sid, eid)).fetchone()
+    avant = p["statut"] if p else "aucun pointage"
+    if p:
+        db().execute("UPDATE pointage SET statut = ?, motif = ?, corrige_par = ? WHERE id = ?",
+                     (statut, motif, session["identifiant"], p["id"]))
+    else:
+        db().execute(
+            "INSERT INTO pointage (etudiant_id, seance_id, salle, horodatage, statut, motif, corrige_par) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (eid, sid, s["salle"], maintenant().isoformat(), statut, motif, session["identifiant"]))
+    journaliser("correction_presence",
+                f"séance {sid}, {e['prenom']} {e['nom']} : {avant} → {statut} ({motif})")
+    db().commit()
+    flash(f"Présence de {e['prenom']} {e['nom']} corrigée.", "ok")
+    return redirect(url_for("admin_seance", sid=sid))
+
+
+def cellule_csv(v):
+    v = "" if v is None else str(v)
+    # Évite l'injection de formules à l'ouverture dans un tableur.
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
+@app.route("/admin/seance/<int:sid>/export.csv")
+@connexion_requise("admin")
+def admin_export(sid):
+    s = seance_ou_404(sid)
+    sortie = io.StringIO()
+    w = csv.writer(sortie, delimiter=";")
+    w.writerow(["Date", "Début", "Fin", "Cours", "Salle", "Groupe", "Nom", "Prénom", "Statut", "Heure", "Motif"])
+    for l in bilan_seance(s):
+        e = l["etudiant"]
+        w.writerow([cellule_csv(x) for x in (
+            fmt_date(s["debut"]), fmt_heure(s["debut"]), fmt_heure(s["fin"]), s["intitule"], s["salle"],
+            e["groupe"], e["nom"], e["prenom"], LIBELLES[l["statut"]][0], l["heure"], l["motif"])])
+    journaliser("export_csv", f"séance {sid}")
+    db().commit()
+    return Response("﻿" + sortie.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename=seance_{sid}.csv"})
+
+
+# ---------------------------------------------------------------- administration : étudiants et groupes
+@app.route("/admin/etudiants", methods=["GET", "POST"])
+@connexion_requise("admin")
+def admin_etudiants():
+    if request.method == "POST":
+        f = request.form
+        nom, prenom = f.get("nom", "").strip(), f.get("prenom", "").strip()
+        groupe = f.get("groupe", "").strip() or None
+        try:
+            position = int(f.get("empreinte_id", ""))
+        except ValueError:
+            position = None
+        if not nom or not prenom or position is None:
+            flash("Nom, prénom et position d'empreinte sont obligatoires.", "ko")
+            return redirect(url_for("admin_etudiants"))
+        try:
+            db().execute("INSERT INTO etudiant (nom, prenom, groupe, empreinte_id) VALUES (?,?,?,?)",
+                         (nom, prenom, groupe, position))
+        except sqlite3.IntegrityError:
+            flash(f"La position {position} est déjà liée à un étudiant.", "ko")
+            return redirect(url_for("admin_etudiants"))
+        journaliser("ajout_etudiant", f"{prenom} {nom} (position {position}, {groupe or 'sans groupe'})")
+        db().commit()
+        flash(f"{prenom} {nom} ajouté. Crée-lui un compte dans la liste.", "ok")
+        return redirect(url_for("admin_etudiants"))
+
+    etudiants = db().execute(
+        "SELECT e.*, u.identifiant FROM etudiant e "
+        "LEFT JOIN utilisateur u ON u.etudiant_id = e.id ORDER BY e.nom, e.prenom").fetchall()
+    return render_template("admin_etudiants.html", etudiants=etudiants, groupes=liste_groupes())
+
+
+@app.route("/admin/etudiants/<int:eid>/groupe", methods=["POST"])
+@connexion_requise("admin")
+def admin_groupe_etudiant(eid):
+    e = db().execute("SELECT * FROM etudiant WHERE id = ?", (eid,)).fetchone()
+    if e is None:
+        abort(404)
+    groupe = request.form.get("groupe", "").strip() or None
+    db().execute("UPDATE etudiant SET groupe = ? WHERE id = ?", (groupe, eid))
+    journaliser("changement_groupe", f"{e['prenom']} {e['nom']} : {e['groupe'] or '—'} → {groupe or '—'}")
+    db().commit()
+    flash(f"{e['prenom']} {e['nom']} est maintenant dans le groupe {groupe or '—'}.", "ok")
+    return redirect(url_for("admin_etudiants"))
+
+
+@app.route("/admin/etudiants/<int:eid>/compte", methods=["POST"])
+@connexion_requise("admin")
+def admin_compte(eid):
+    e = db().execute("SELECT * FROM etudiant WHERE id = ?", (eid,)).fetchone()
+    if e is None:
+        abort(404)
+    mdp = request.form.get("mot_de_passe", "")
+    if len(mdp) < MDP_MIN:
+        flash(f"Le mot de passe doit faire au moins {MDP_MIN} caractères.", "ko")
+        return redirect(url_for("admin_etudiants"))
+    u = db().execute("SELECT * FROM utilisateur WHERE etudiant_id = ?", (eid,)).fetchone()
+    if u:
+        db().execute("UPDATE utilisateur SET mot_de_passe = ? WHERE id = ?",
+                     (generate_password_hash(mdp), u["id"]))
+        journaliser("reinitialisation_mot_de_passe", u["identifiant"])
+        flash(f"Mot de passe de {u['identifiant']} réinitialisé.", "ok")
+    else:
+        ident = request.form.get("identifiant", "").strip()
+        if not ident:
+            flash("Indique un identifiant.", "ko")
+            return redirect(url_for("admin_etudiants"))
+        try:
+            db().execute("INSERT INTO utilisateur (identifiant, mot_de_passe, role, etudiant_id) "
+                         "VALUES (?,?, 'etudiant', ?)", (ident, generate_password_hash(mdp), eid))
+        except sqlite3.IntegrityError:
+            flash(f"L'identifiant {ident} est déjà pris.", "ko")
+            return redirect(url_for("admin_etudiants"))
+        journaliser("creation_compte_etudiant", f"{ident} → {e['prenom']} {e['nom']}")
+        flash(f"Compte {ident} créé.", "ok")
+    db().commit()
+    return redirect(url_for("admin_etudiants"))
+
+
+@app.route("/admin/groupes", methods=["GET", "POST"])
+@connexion_requise("admin")
+def admin_groupes():
+    if request.method == "POST":
+        nom = request.form.get("nom", "").strip()[:30]
+        parent = request.form.get("parent", "").strip() or None
+        if not nom or "," in nom:
+            flash("Nom de groupe invalide (pas de virgule).", "ko")
+            return redirect(url_for("admin_groupes"))
+        if parent and (parent not in parents() or nom in ancetres(parent)):
+            flash("Ce groupe parent est impossible (il créerait une boucle).", "ko")
+            return redirect(url_for("admin_groupes"))
+        existe = nom in parents()
+        db().execute("INSERT INTO groupe (nom, parent) VALUES (?, ?) "
+                     "ON CONFLICT(nom) DO UPDATE SET parent = excluded.parent", (nom, parent))
+        journaliser("groupe", f"{nom} → dans {parent or 'aucun'}")
+        db().commit()
+        flash(f"Groupe {nom} {'modifié' if existe else 'ajouté'}.", "ok")
+        return redirect(url_for("admin_groupes"))
+
+    lignes = []
+    for nom in liste_groupes():
+        lignes.append({
+            "nom": nom, "parent": parents().get(nom),
+            "chemin": " → ".join(sorted(ancetres(nom), key=lambda x: -len(ancetres(x)))),
+            "nb": db().execute("SELECT COUNT(*) FROM etudiant WHERE groupe = ?", (nom,)).fetchone()[0],
+        })
+    return render_template("admin_groupes.html", lignes=lignes, groupes=liste_groupes())
+
+
+# ---------------------------------------------------------------- import de l'emploi du temps ADE (.ics)
+RE_GROUPE = re.compile(r"^(?:(\S+)\s+)?(BUT\s.+)$")
+IGNORER = re.compile(r"vacances|facultati", re.I)
+
+
+def ics_texte(v):
+    return (v.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",")
+             .replace("\\;", ";").replace("\\\\", "\\"))
+
+
+def ics_evenements(contenu):
+    txt = contenu.replace("\r\n", "\n").replace("\r", "\n")
+    txt = re.sub(r"\n[ \t]", "", txt)  # lignes repliées (RFC 5545)
+    for bloc in re.findall(r"BEGIN:VEVENT\n(.*?)END:VEVENT", txt, re.S):
+        champs = {}
+        for ligne in bloc.split("\n"):
+            if ":" in ligne:
+                cle, val = ligne.split(":", 1)
+                nom, *params = cle.split(";")
+                champs[nom.upper()] = (val, params)
+        yield champs
+
+
+def ics_date(valeur, params):
+    if "T" not in valeur:
+        return None  # journée entière : ignorée
+    if valeur.endswith("Z"):
+        d = datetime.strptime(valeur, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        return d.astimezone(FUSEAU).replace(tzinfo=None)
+    d = datetime.strptime(valeur[:15], "%Y%m%dT%H%M%S")
+    tzid = next((p.split("=", 1)[1] for p in params if p.upper().startswith("TZID=")), None)
+    if tzid and ZoneInfo:
+        try:
+            return d.replace(tzinfo=ZoneInfo(tzid)).astimezone(FUSEAU).replace(tzinfo=None)
+        except Exception:
+            pass
+    return d
+
+
+def ics_description(desc):
+    """ADE : une ligne par groupe ('TP1 BUT RT3', 'BUT RT3'), puis les enseignants."""
+    groupes, personnes = [], []
+    for ligne in ics_texte(desc).split("\n"):
+        ligne = ligne.strip()
+        if not ligne or ligne.startswith("(Exported"):
+            continue
+        m = RE_GROUPE.match(ligne)
+        if m:
+            groupes.append((m.group(1) or m.group(2), m.group(2) if m.group(1) else None))
+        else:
+            personnes.append(ligne)
+    return groupes, personnes
+
+
+def importer_ics(contenu, ignorer_facultatif=True):
+    crees = maj = ignores = 0
+    for ev in ics_evenements(contenu):
+        intitule = re.sub(r"\s+", " ", ics_texte(ev.get("SUMMARY", ("", []))[0])).strip()[:120] or "Cours"
+        if ignorer_facultatif and IGNORER.search(intitule):
+            ignores += 1
+            continue
+        try:
+            debut = ics_date(*ev["DTSTART"])
+            fin = ics_date(*ev["DTEND"]) if "DTEND" in ev else None
+        except (KeyError, ValueError):
+            debut = fin = None
+        if not debut or not fin or fin <= debut:
+            ignores += 1
+            continue
+        salle = ", ".join(x.strip() for x in ics_texte(ev.get("LOCATION", ("", []))[0]).split(",") if x.strip())
+        groupes, personnes = ics_description(ev.get("DESCRIPTION", ("", []))[0])
+        for nom, promo in groupes:  # groupes inconnus : rattachés à leur promo
+            if promo and promo not in parents():
+                db().execute("INSERT OR IGNORE INTO groupe (nom, parent) VALUES (?, NULL)", (promo,))
+                parents()[promo] = None
+            if nom not in parents():
+                db().execute("INSERT OR IGNORE INTO groupe (nom, parent) VALUES (?, ?)", (nom, promo))
+                parents()[nom] = promo
+        valeurs = (intitule, salle[:60] or "Non précisée", debut.isoformat(), fin.isoformat(),
+                   normaliser_groupes(", ".join(n for n, _ in groupes)), ", ".join(personnes)[:120] or None)
+        uid = ev.get("UID", ("", []))[0].strip() or None
+        existant = db().execute("SELECT id FROM seance WHERE uid_ade = ?", (uid,)).fetchone() if uid else None
+        if existant:
+            db().execute("UPDATE seance SET intitule = ?, salle = ?, debut = ?, fin = ?, groupe = ?, enseignant = ? "
+                         "WHERE id = ?", valeurs + (existant["id"],))
+            maj += 1
+        else:
+            db().execute("INSERT INTO seance (intitule, salle, debut, fin, groupe, enseignant, uid_ade) "
+                         "VALUES (?,?,?,?,?,?,?)", valeurs + (uid,))
+            crees += 1
+    return crees, maj, ignores
+
+
+@app.route("/admin/import", methods=["GET", "POST"])
+@connexion_requise("admin")
+def admin_import():
+    if request.method == "POST":
+        fichier = request.files.get("fichier")
+        if not fichier or not fichier.filename.lower().endswith(".ics"):
+            flash("Choisis un fichier .ics exporté depuis ADE.", "ko")
+            return redirect(url_for("admin_import"))
+        contenu = fichier.read().decode("utf-8", errors="replace")
+        if "BEGIN:VCALENDAR" not in contenu:
+            flash("Ce fichier n'est pas un calendrier .ics valide.", "ko")
+            return redirect(url_for("admin_import"))
+        crees, maj, ignores = importer_ics(contenu, bool(request.form.get("ignorer")))
+        journaliser("import_ics", f"{fichier.filename} : {crees} créés, {maj} mis à jour, {ignores} ignorés")
+        db().commit()
+        flash(f"Import terminé : {crees} cours créés, {maj} mis à jour, {ignores} ignorés.", "ok")
+        return redirect(url_for("admin_calendrier"))
+    return render_template("admin_import.html")
+
+
+# ---------------------------------------------------------------- calendrier administration
+@app.route("/admin/calendrier")
+@connexion_requise("admin")
+def admin_calendrier():
+    return render_template("calendrier.html", lecture=False, groupes=liste_groupes(),
+                           api=url_for("api_seances"))
+
+
+@app.route("/admin/api/seances", methods=["GET", "POST"])
+@connexion_requise("admin")
+def api_seances():
+    if request.method == "GET":
+        debut, fin = lire_date(request.args.get("start")), lire_date(request.args.get("end"))
+        if debut is None or fin is None:
+            return erreur_json("Paramètres start et end obligatoires.")
+        filtre = request.args.get("groupe", "").strip()
+        lignes = [s for s in seances_entre(debut, fin) if not filtre or concerne(s, filtre)]
+        return jsonify([seance_vers_json(s, s["nb"]) for s in lignes])
+
+    data = request.get_json(silent=True) or {}
+    salle, intitule = texte(data, "salle", longueur=60), texte(data, "intitule", longueur=120)
+    groupe = normaliser_groupes(texte(data, "groupe"))
+    debut, fin = lire_date(data.get("debut")), lire_date(data.get("fin"))
+    try:
+        repeter = max(1, min(int(data.get("repeter", 1)), 30))
+    except (TypeError, ValueError):
+        repeter = 1
+    creneaux = []
+    for i in range(repeter):
+        d = debut + timedelta(weeks=i) if debut else None
+        f = fin + timedelta(weeks=i) if fin else None
+        probleme = verifier_creneau(salle, d, f)
+        if probleme:
+            if repeter > 1 and d:
+                probleme = f"Semaine du {d:%d/%m} : {probleme}"
+            return erreur_json(probleme, 409 if "occupée" in probleme else 400)
+        creneaux.append((d, f))
+    ids = []
+    for d, f in creneaux:
+        cur = db().execute(
+            "INSERT INTO seance (salle, debut, fin, groupe, intitule) VALUES (?,?,?,?,?)",
+            (salle, d.isoformat(), f.isoformat(), groupe, intitule))
+        ids.append(cur.lastrowid)
+    journaliser("creation_seance",
+                f"{intitule or 'cours'} {salle} {debut:%d/%m %H:%M}–{fin:%H:%M}"
+                + (f", {repeter} semaines" if repeter > 1 else ""))
+    db().commit()
+    return jsonify(ids=ids, nb=len(ids)), 201
+
+
+@app.route("/admin/api/seances/<int:sid>", methods=["PATCH", "DELETE"])
+@connexion_requise("admin")
+def api_seance(sid):
+    s = db().execute("SELECT * FROM seance WHERE id = ?", (sid,)).fetchone()
+    if s is None:
+        return erreur_json("Cours introuvable.", 404)
+    nb = db().execute("SELECT COUNT(*) FROM pointage WHERE seance_id = ?", (sid,)).fetchone()[0]
+
+    if request.method == "DELETE":
+        if nb:
+            return erreur_json(f"Ce cours a déjà {nb} pointage(s) : il ne peut pas être supprimé. "
+                               "Corrige plutôt les présences.", 409)
+        db().execute("DELETE FROM seance WHERE id = ?", (sid,))
+        journaliser("suppression_seance",
+                    f"{s['intitule'] or 'cours'} {s['salle']} {fmt_date(s['debut'])} {fmt_heure(s['debut'])}")
+        db().commit()
+        return jsonify(ok=True)
+
+    data = request.get_json(silent=True) or {}
+    salle = texte(data, "salle", s["salle"], longueur=60)
+    groupe = normaliser_groupes(texte(data, "groupe")) if "groupe" in data else s["groupe"]
+    intitule = texte(data, "intitule", longueur=120) if "intitule" in data else s["intitule"]
+    debut = lire_date(data.get("debut", s["debut"]))
+    fin = lire_date(data.get("fin", s["fin"]))
+    probleme = verifier_creneau(salle, debut, fin, exclure=sid)
+    if probleme:
+        return erreur_json(probleme, 409 if "occupée" in probleme else 400)
+    db().execute("UPDATE seance SET salle = ?, groupe = ?, intitule = ?, debut = ?, fin = ? WHERE id = ?",
+                 (salle, groupe, intitule, debut.isoformat(), fin.isoformat(), sid))
+    journaliser("modification_seance",
+                f"séance {sid} : {fmt_date(s['debut'])} {fmt_heure(s['debut'])}–{fmt_heure(s['fin'])} {s['salle']}"
+                f" → {debut:%d/%m/%Y %H:%M}–{fin:%H:%M} {salle}")
+    db().commit()
+    s = db().execute("SELECT * FROM seance WHERE id = ?", (sid,)).fetchone()
+    return jsonify(seance_vers_json(s, nb))
+
+
+@app.route("/admin/journal")
+@connexion_requise("admin")
+def admin_journal():
+    entrees = db().execute("SELECT * FROM journal ORDER BY id DESC LIMIT 300").fetchall()
+    return render_template("admin_journal.html", entrees=entrees)
+
+
+# ---------------------------------------------------------------- espace étudiant
+def etudiant_connecte():
+    e = db().execute("SELECT * FROM etudiant WHERE id = ?", (session.get("etudiant_id"),)).fetchone()
+    if e is None:
+        abort(403)
+    return e
+
+
+@app.route("/etudiant/calendrier")
+@connexion_requise("etudiant")
+def etudiant_calendrier():
+    e = etudiant_connecte()
+    return render_template("calendrier.html", lecture=True, e=e, api=url_for("api_etudiant_seances"))
+
+
+@app.route("/etudiant/api/seances")
+@connexion_requise("etudiant")
+def api_etudiant_seances():
+    e = etudiant_connecte()
+    debut, fin = lire_date(request.args.get("start")), lire_date(request.args.get("end"))
+    if debut is None or fin is None:
+        return erreur_json("Paramètres start et end obligatoires.")
+    pointages = {p["seance_id"]: p for p in
+                 db().execute("SELECT * FROM pointage WHERE etudiant_id = ?", (e["id"],))}
+    now = maintenant()
+    resultat = []
+    for s in seances_entre(debut, fin):
+        if s["id"] in pointages or concerne(s, e["groupe"]):
+            resultat.append(seance_vers_json(s, statut=statut_etudiant(s, pointages.get(s["id"]), now)))
+    return jsonify(resultat)
+
+
+@app.route("/etudiant")
+@connexion_requise("etudiant")
+def etudiant_accueil():
+    e = etudiant_connecte()
+    now = maintenant()
+    pointages = {p["seance_id"]: p for p in
+                 db().execute("SELECT * FROM pointage WHERE etudiant_id = ?", (e["id"],))}
+    seances = db().execute("SELECT * FROM seance WHERE debut <= ? ORDER BY debut DESC",
+                           (now.isoformat(),)).fetchall()
+    lignes, total = [], {"present": 0, "retard": 0, "absent": 0, "justifie": 0}
+    for s in seances:
+        if s["id"] not in pointages and not concerne(s, e["groupe"]):
+            continue
+        p = pointages.get(s["id"])
+        statut = statut_etudiant(s, p, now)
+        if statut in total:
+            total[statut] += 1
+        lignes.append({"s": s, "statut": statut,
+                       "heure": fmt_heure(p["horodatage"]) if p and p["statut"] in ("present", "retard") else "",
+                       "motif": (p["motif"] or "") if p else ""})
+    return render_template("etudiant.html", e=e, lignes=lignes[:300], total=total)
+
+
+@app.errorhandler(403)
+def interdit(_e):
+    return render_template("erreur.html", code=403, message="Accès interdit."), 403
+
+
+@app.errorhandler(404)
+def introuvable(_e):
+    return render_template("erreur.html", code=404, message="Page introuvable."), 404
+
+
+@app.errorhandler(413)
+def trop_gros(_e):
+    return render_template("erreur.html", code=413, message="Fichier trop volumineux (5 Mo maximum)."), 413
+
+
+init_db()

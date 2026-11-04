@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block titre %}Séance {{ s.id }}{% endblock %}
+{% block contenu %}
+<p><a href="{{ url_for('admin_seances') }}">← Séances</a></p>
+<h1>{{ s.intitule or 'Séance' }} · {{ s.salle }}</h1>
+<p class="aide">{{ s.debut|date }}, {{ s.debut|heure }}–{{ s.fin|heure }} · groupes {{ s.groupe or 'tous' }}{% if s.enseignant %} · {{ s.enseignant }}{% endif %}</p>
+<div class="chiffres">
+  <div><b>{{ n.present }}</b> présents</div>
+  <div><b>{{ n.retard }}</b> retards</div>
+  <div><b>{{ n.absent }}</b> absents</div>
+  <div><b>{{ n.non_pointe }}</b> non pointés</div>
+  <div><b>{{ n.justifie }}</b> justifiés</div>
+  <a class="bouton" href="{{ url_for('admin_export', sid=s.id) }}">Exporter en CSV</a>
+</div>
+<section class="carte">
+  <div class="defile"><table>
+    <thead><tr><th>Étudiant</th><th>Groupe</th><th>Statut</th><th>Heure</th><th>Motif</th><th>Corriger</th></tr></thead>
+    <tbody>
+    {% for l in lignes %}{% set e = l.etudiant %}
+      <tr>
+        <td>{{ e.nom }} {{ e.prenom }}</td><td>{{ e.groupe or '—' }}</td>
+        <td>{{ badge(l.statut) }}</td><td>{{ l.heure }}</td>
+        <td>{{ l.motif }}{% if l.corrige_par %} <span class="aide">({{ l.corrige_par }})</span>{% endif %}</td>
+        <td>
+          <form method="post" action="{{ url_for('admin_corriger', sid=s.id) }}" class="ligne">
+            <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+            <input type="hidden" name="etudiant_id" value="{{ e.id }}">
+            <select name="statut">{% for st in statuts %}<option value="{{ st }}" {% if st == l.statut %}selected{% endif %}>{{ libelles[st][0] }}</option>{% endfor %}</select>
+            <input name="motif" placeholder="Motif (obligatoire)" required>
+            <button type="submit">OK</button>
+          </form>
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="aide">Aucun étudiant attendu pour ce groupe.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endblock %}

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block titre %}Présences{% endblock %} · IUT de La Réunion</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="barre">
+  <a class="marque" href="{{ url_for('accueil') }}">Présences <span>IUT</span></a>
+  {% if session.uid %}
+  <nav>
+    {% if session.role == 'admin' %}
+      <a href="{{ url_for('admin_calendrier') }}">Calendrier</a>
+      <a href="{{ url_for('admin_seances') }}">Séances</a>
+      <a href="{{ url_for('admin_etudiants') }}">Étudiants</a>
+      <a href="{{ url_for('admin_groupes') }}">Groupes</a>
+      <a href="{{ url_for('admin_import') }}">Import ADE</a>
+      <a href="{{ url_for('admin_journal') }}">Journal</a>
+    {% else %}
+      <a href="{{ url_for('etudiant_calendrier') }}">Emploi du temps</a>
+      <a href="{{ url_for('etudiant_accueil') }}">Mes présences</a>
+    {% endif %}
+    <a href="{{ url_for('mot_de_passe') }}">Mot de passe</a>
+    <form method="post" action="{{ url_for('logout') }}" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+      <button class="lien" type="submit">Déconnexion · {{ session.identifiant }}</button>
+    </form>
+  </nav>
+  {% endif %}
+</header>
+<main>
+  {% with msgs = get_flashed_messages(with_categories=true) %}
+    {% for cat, m in msgs %}<p class="flash {{ cat }}">{{ m }}</p>{% endfor %}
+  {% endwith %}
+  {% block contenu %}{% endblock %}
+</main>
+</body>
+</html>

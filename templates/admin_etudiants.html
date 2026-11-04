@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block titre %}Étudiants{% endblock %}
+{% block contenu %}
+<h1>Étudiants</h1>
+<section class="carte">
+  <h2>Ajouter un étudiant</h2>
+  <p class="aide">Enregistre d'abord son empreinte sur le Pi (<code>python enroll.py</code>) et note la position affichée.</p>
+  <form method="post" class="grille">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <label>Nom <input name="nom" required></label>
+    <label>Prénom <input name="prenom" required></label>
+    <label>Groupe
+      <select name="groupe"><option value="">—</option>{% for g in groupes %}<option value="{{ g }}">{{ g }}</option>{% endfor %}</select>
+    </label>
+    <label>Position empreinte <input name="empreinte_id" type="number" min="0" required></label>
+    <button type="submit">Ajouter</button>
+  </form>
+</section>
+<section class="carte">
+  <h2>Liste et comptes</h2>
+  <div class="defile"><table>
+    <thead><tr><th>Nom</th><th>Prénom</th><th>Groupe</th><th class="num">Empreinte</th><th>Compte</th></tr></thead>
+    <tbody>
+    {% for e in etudiants %}
+      <tr>
+        <td>{{ e.nom }}</td><td>{{ e.prenom }}</td>
+        <td>
+          <form method="post" action="{{ url_for('admin_groupe_etudiant', eid=e.id) }}" class="ligne">
+            <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+            <select name="groupe" aria-label="Groupe de {{ e.prenom }} {{ e.nom }}">
+              <option value="">—</option>
+              {% for g in groupes %}<option value="{{ g }}" {% if g == e.groupe %}selected{% endif %}>{{ g }}</option>{% endfor %}
+              {% if e.groupe and e.groupe not in groupes %}<option value="{{ e.groupe }}" selected>{{ e.groupe }} (inconnu)</option>{% endif %}
+            </select>
+            <button type="submit">OK</button>
+          </form>
+        </td>
+        <td class="num">{{ e.empreinte_id }}</td>
+        <td>
+          <form method="post" action="{{ url_for('admin_compte', eid=e.id) }}" class="ligne">
+            <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+            {% if e.identifiant %}
+              <span class="ident">{{ e.identifiant }}</span>
+              <input name="mot_de_passe" type="password" minlength="8" placeholder="Nouveau mot de passe" autocomplete="new-password" required>
+              <button type="submit">Réinitialiser</button>
+            {% else %}
+              <input name="identifiant" placeholder="Identifiant" required>
+              <input name="mot_de_passe" type="password" minlength="8" placeholder="Mot de passe initial" autocomplete="new-password" required>
+              <button type="submit">Créer le compte</button>
+            {% endif %}
+          </form>
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="aide">Aucun étudiant.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endblock %}

@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block titre %}Journal{% endblock %}
+{% block contenu %}
+<h1>Journal des actions</h1>
+<section class="carte">
+  <div class="defile"><table>
+    <thead><tr><th>Date</th><th>Heure</th><th>Utilisateur</th><th>Action</th><th>Détail</th></tr></thead>
+    <tbody>
+    {% for j in entrees %}
+      <tr><td>{{ j.horodatage|date }}</td><td>{{ j.horodatage|heure }}</td><td>{{ j.utilisateur }}</td><td>{{ j.action }}</td><td>{{ j.detail }}</td></tr>
+    {% else %}
+      <tr><td colspan="5" class="aide">Journal vide.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endblock %}

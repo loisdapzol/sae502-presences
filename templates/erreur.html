@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{% block titre %}Erreur {{ code }}{% endblock %}
+{% block contenu %}
+<section class="carte etroite"><h1>Erreur {{ code }}</h1><p>{{ message }}</p><p><a href="{{ url_for('accueil') }}">Retour à l'accueil</a></p></section>
+{% endblock %}

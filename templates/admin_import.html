@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block titre %}Import ADE{% endblock %}
+{% block contenu %}
+<h1>Importer l'emploi du temps</h1>
+<section class="carte">
+  <p>Exporte ton emploi du temps depuis ADE au format <b>.ics</b>, puis envoie-le ici. Chaque cours est créé avec son intitulé, sa salle, ses groupes (TP1, TD2, BUT RT3…) et son enseignant.</p>
+  <p class="aide">Tu peux réimporter un fichier mis à jour : les cours déjà importés sont modifiés, pas dupliqués.</p>
+  <form method="post" enctype="multipart/form-data" class="pile">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <label>Fichier .ics <input type="file" name="fichier" accept=".ics,text/calendar" required></label>
+    <label class="case"><input type="checkbox" name="ignorer" value="1" checked> Ignorer les vacances et les activités facultatives</label>
+    <button type="submit">Importer</button>
+  </form>
+</section>
+{% endblock %}

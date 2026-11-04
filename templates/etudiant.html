@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block titre %}Mes présences{% endblock %}
+{% block contenu %}
+<h1>{{ e.prenom }} {{ e.nom }}</h1>
+<p class="aide">Groupe {{ e.groupe or '—' }}</p>
+<div class="chiffres">
+  <div><b>{{ total.present }}</b> présences</div>
+  <div><b>{{ total.retard }}</b> retards</div>
+  <div><b>{{ total.absent }}</b> absences</div>
+  <div><b>{{ total.justifie }}</b> justifiées</div>
+</div>
+<section class="carte">
+  <div class="defile"><table>
+    <thead><tr><th>Date</th><th>Horaire</th><th>Intitulé</th><th>Salle</th><th>Statut</th><th>Heure</th><th>Motif</th></tr></thead>
+    <tbody>
+    {% for l in lignes %}{% set s = l.s %}
+      <tr><td>{{ s.debut|date }}</td><td>{{ s.debut|heure }}–{{ s.fin|heure }}</td><td>{{ s.intitule or '—' }}</td>
+        <td>{{ s.salle }}</td><td>{{ badge(l.statut) }}</td><td>{{ l.heure }}</td><td>{{ l.motif }}</td></tr>
+    {% else %}
+      <tr><td colspan="7" class="aide">Aucune séance.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endblock %}

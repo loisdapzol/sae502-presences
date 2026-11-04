@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block titre %}Mot de passe{% endblock %}
+{% block contenu %}
+<section class="carte etroite">
+  <h1>Changer de mot de passe</h1>
+  <form method="post" class="pile">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <label>Mot de passe actuel <input name="ancien" type="password" autocomplete="current-password" required></label>
+    <label>Nouveau (8 caractères minimum) <input name="nouveau" type="password" minlength="8" autocomplete="new-password" required></label>
+    <label>Confirmation <input name="confirmation" type="password" minlength="8" autocomplete="new-password" required></label>
+    <button type="submit">Enregistrer</button>
+  </form>
+</section>
+{% endblock %}

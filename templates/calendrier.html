@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block titre %}{{ 'Emploi du temps' if lecture else 'Calendrier' }}{% endblock %}
+{% block contenu %}
+<div class="cal-barre">
+  <h1 id="cal-titre">Calendrier</h1>
+  {% if not lecture %}
+  <label class="cal-filtre">Voir
+    <select id="cal-filtre">
+      <option value="">Tous les cours</option>
+      {% for g in groupes %}<option value="{{ g }}">comme {{ g }}</option>{% endfor %}
+    </select>
+  </label>
+  {% endif %}
+  <button type="button" class="second" id="cal-prec" aria-label="Semaine précédente">←</button>
+  <button type="button" class="second" id="cal-auj">Aujourd'hui</button>
+  <button type="button" class="second" id="cal-suiv" aria-label="Semaine suivante">→</button>
+  {% if not lecture %}<button type="button" id="cal-nouveau">+ Nouveau cours</button>{% endif %}
+</div>
+{% if lecture %}
+<p class="aide">{{ e.prenom }} {{ e.nom }} · groupe {{ e.groupe or '—' }} : seuls tes cours sont affichés, avec ta présence une fois le cours passé.</p>
+{% else %}
+<p class="aide">Glisse sur un créneau vide pour ajouter un cours. Glisse un cours pour le déplacer, tire son bord du bas pour changer sa durée, clique dessus pour le modifier. « Voir comme TP1 » affiche ce que voit un étudiant de TP1.</p>
+{% endif %}
+<p id="cal-statut" class="cal-statut" role="status"></p>
+<div class="cal-defile">
+  <div id="cal"
+       data-api="{{ api }}"
+       data-csrf="{{ csrf_token() }}"
+       data-lecture="{{ '1' if lecture else '0' }}"
+       {% if not lecture %}data-presences="{{ url_for('admin_seance', sid=0) }}"{% endif %}>
+    <div id="cal-grille"></div>
+  </div>
+</div>
+
+{% if not lecture %}
+<dialog id="dlg">
+  <form id="dlg-form" class="pile">
+    <h2 id="dlg-titre">Nouveau cours</h2>
+    <label>Intitulé <input name="intitule" placeholder="R5.01 Réseaux" maxlength="120"></label>
+    <div class="grille2">
+      <label>Salle <input name="salle" required maxlength="60"></label>
+      <label>Groupes <input name="groupe" placeholder="TP1, TD2… vide = tous" maxlength="80" list="liste-groupes"></label>
+    </div>
+    <datalist id="liste-groupes">{% for g in groupes %}<option value="{{ g }}">{% endfor %}</datalist>
+    <label>Date <input name="date" type="date" required></label>
+    <div class="grille2">
+      <label>Début <input name="debut" type="time" required></label>
+      <label>Fin <input name="fin" type="time" required></label>
+    </div>
+    <label id="dlg-repeter">Répéter chaque semaine
+      <select name="repeter">
+        {% for n in range(1, 17) %}<option value="{{ n }}">{{ 'Non' if n == 1 else n ~ ' semaines' }}</option>{% endfor %}
+      </select>
+    </label>
+    <p class="dlg-erreur" id="dlg-erreur" role="alert"></p>
+    <div class="dlg-actions">
+      <button type="button" class="danger gauche" id="dlg-supprimer">Supprimer</button>
+      <a class="bouton second" id="dlg-presences" href="#">Présences</a>
+      <button type="button" class="second" id="dlg-annuler">Annuler</button>
+      <button type="submit">Enregistrer</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
+<script src="{{ url_for('static', filename='calendrier.js') }}"></script>
+{% endblock %}
