@@ -16,12 +16,37 @@
   </form>
 </section>
 <section class="carte">
+  <h2>Enseignants de l'emploi du temps</h2>
+  {% if edt %}
+  <p class="aide">Noms trouvés dans les cours importés d'ADE. Le bouton crée un compte à chaque enseignant qui n'en a pas,
+    avec le mot de passe ci-dessous : il devra le changer à sa première connexion.</p>
+  <form method="post" action="{{ url_for('admin_comptes_edt') }}" class="ligne">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <label>Mot de passe provisoire <input name="mot_de_passe" value="{{ mdp_defaut }}" minlength="8" required></label>
+    <button type="submit">Créer les comptes manquants ({{ edt | rejectattr('existe') | list | length }})</button>
+  </form>
+  <div class="defile"><table>
+    <thead><tr><th>Nom dans ADE</th><th>Identifiant</th><th>Compte</th></tr></thead>
+    <tbody>
+    {% for l in edt %}
+      <tr><td>{{ l.nom }}</td><td><b>{{ l.identifiant }}</b></td>
+        <td>{% if l.existe %}<span class="badge ok">Créé</span>{% else %}<span class="badge neutre">À créer</span>{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% else %}
+  <p class="aide">Aucun enseignant trouvé : importe d'abord l'emploi du temps (page Import ADE).</p>
+  {% endif %}
+</section>
+<section class="carte">
+  <h2>Tous les comptes</h2>
   <div class="defile"><table>
     <thead><tr><th>Identifiant</th><th>Rôle</th><th>Mot de passe</th></tr></thead>
     <tbody>
     {% for c in comptes %}
       <tr>
-        <td><b>{{ c.identifiant }}</b></td>
+        <td><b>{{ c.identifiant }}</b>{% if c.enseignant_ade %}<br><span class="aide">{{ c.enseignant_ade }}</span>{% endif %}
+          {% if c.mdp_provisoire %}<span class="badge warn">mot de passe provisoire</span>{% endif %}</td>
         <td>{{ 'Administrateur' if c.role == 'admin' else 'Enseignant' }}</td>
         <td>
           <form method="post" action="{{ url_for('admin_compte_mdp', uid=c.id) }}" class="ligne">

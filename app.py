@@ -8,6 +8,7 @@ import io
 import os
 import re
 import secrets
+import unicodedata
 import sqlite3
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -171,6 +172,10 @@ def init_db():
         if col not in colonnes(conn, "seance"):
             conn.execute(f"ALTER TABLE seance ADD COLUMN {col} TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_seance_uid ON seance(uid_ade)")
+    if "enseignant_ade" not in colonnes(conn, "utilisateur"):
+        conn.execute("ALTER TABLE utilisateur ADD COLUMN enseignant_ade TEXT")   # nom tel qu'écrit dans ADE
+    if "mdp_provisoire" not in colonnes(conn, "utilisateur"):
+        conn.execute("ALTER TABLE utilisateur ADD COLUMN mdp_provisoire INTEGER NOT NULL DEFAULT 0")
     for col in ("motif", "corrige_par"):
         if col not in colonnes(conn, "pointage"):
             conn.execute(f"ALTER TABLE pointage ADD COLUMN {col} TEXT")
@@ -262,6 +267,9 @@ def connexion_requise(role=None):
         def enveloppe(*args, **kwargs):
             if "uid" not in session:
                 return redirect(url_for("login"))
+            if session.get("mdp_provisoire") and request.endpoint != "mot_de_passe":
+                flash("Mot de passe provisoire : choisis ton propre mot de passe avant de continuer.", "ko")
+                return redirect(url_for("mot_de_passe"))
             roles = (role,) if isinstance(role, str) else role
             if role and session.get("role") not in roles:
                 abort(403)
@@ -384,7 +392,7 @@ def login():
         session.clear()
         session.permanent = True
         session.update(uid=u["id"], identifiant=u["identifiant"], role=u["role"],
-                       etudiant_id=u["etudiant_id"])
+                       etudiant_id=u["etudiant_id"], mdp_provisoire=bool(u["mdp_provisoire"]))
         journaliser("connexion")
         db().commit()
         return redirect(url_for("accueil"))
@@ -410,9 +418,12 @@ def mot_de_passe():
             flash(f"Le nouveau mot de passe doit faire au moins {MDP_MIN} caractères.", "ko")
         elif nouveau != request.form.get("confirmation", ""):
             flash("La confirmation ne correspond pas.", "ko")
+        elif nouveau == ancien:
+            flash("Le nouveau mot de passe doit être différent de l'ancien.", "ko")
         else:
-            db().execute("UPDATE utilisateur SET mot_de_passe = ? WHERE id = ?",
+            db().execute("UPDATE utilisateur SET mot_de_passe = ?, mdp_provisoire = 0 WHERE id = ?",
                          (generate_password_hash(nouveau), u["id"]))
+            session.pop("mdp_provisoire", None)
             journaliser("changement_mot_de_passe")
             db().commit()
             flash("Mot de passe modifié.", "ok")
@@ -931,7 +942,76 @@ def admin_comptes():
                 flash(f"L'identifiant {ident} est déjà pris.", "ko")
         return redirect(url_for("admin_comptes"))
     comptes = db().execute("SELECT * FROM utilisateur WHERE role != 'etudiant' ORDER BY role, identifiant").fetchall()
-    return render_template("admin_comptes.html", comptes=comptes)
+    return render_template("admin_comptes.html", comptes=comptes, edt=enseignants_edt_et_comptes(),
+                           mdp_defaut=MDP_DEFAUT_ENSEIGNANT)
+
+
+# ---------------------------------------------------------------- comptes enseignants depuis l'emploi du temps
+MDP_DEFAUT_ENSEIGNANT = "123456789"   # provisoire : l'enseignant doit le changer à sa 1re connexion
+
+
+def enseignants_edt():
+    """Noms des enseignants tels qu'ils apparaissent dans les séances importées d'ADE."""
+    noms = set()
+    for r in db().execute("SELECT enseignant FROM seance WHERE enseignant IS NOT NULL AND enseignant != ''"):
+        noms.update(n.strip() for n in r["enseignant"].split(",") if n.strip())
+    return sorted(noms, key=str.casefold)
+
+
+def sans_accents(texte):
+    return "".join(c for c in unicodedata.normalize("NFKD", texte) if not unicodedata.combining(c))
+
+
+def identifiant_propose(nom_ade, pris):
+    """« HOAREAU Cédric » → « cedric.hoareau » ; numéroté si déjà pris."""
+    mots = sans_accents(nom_ade).split()
+    nom = [m for m in mots if m.isupper() and len(m) > 1]
+    prenom = [m for m in mots if m not in nom]
+    morceaux = (prenom + nom) if nom and prenom else mots
+    base = re.sub(r"[^a-z0-9.\-]", "", ".".join(m.lower() for m in morceaux)).strip(".-")[:36] or "enseignant"
+    ident, n = base, 2
+    while ident in pris:
+        ident, n = f"{base}{n}", n + 1
+    return ident
+
+
+def enseignants_edt_et_comptes():
+    comptes = {r["enseignant_ade"]: r["identifiant"] for r in
+               db().execute("SELECT enseignant_ade, identifiant FROM utilisateur WHERE enseignant_ade IS NOT NULL")}
+    pris = {r[0] for r in db().execute("SELECT identifiant FROM utilisateur")}
+    lignes = []
+    for nom in enseignants_edt():
+        if nom in comptes:
+            lignes.append({"nom": nom, "identifiant": comptes[nom], "existe": True})
+        else:
+            ident = identifiant_propose(nom, pris)
+            pris.add(ident)
+            lignes.append({"nom": nom, "identifiant": ident, "existe": False})
+    return lignes
+
+
+@app.route("/admin/comptes/enseignants-edt", methods=["POST"])
+@connexion_requise("admin")
+def admin_comptes_edt():
+    mdp = request.form.get("mot_de_passe", "") or MDP_DEFAUT_ENSEIGNANT
+    if len(mdp) < MDP_MIN:
+        flash(f"Le mot de passe doit faire au moins {MDP_MIN} caractères.", "ko")
+        return redirect(url_for("admin_comptes"))
+    crees = []
+    for l in enseignants_edt_et_comptes():
+        if l["existe"]:
+            continue
+        db().execute("INSERT INTO utilisateur (identifiant, mot_de_passe, role, enseignant_ade, mdp_provisoire) "
+                     "VALUES (?, ?, 'enseignant', ?, 1)", (l["identifiant"], generate_password_hash(mdp), l["nom"]))
+        crees.append(l["identifiant"])
+    if crees:
+        journaliser("creation_comptes_edt", ", ".join(crees))
+        db().commit()
+        flash(f"{len(crees)} compte(s) enseignant créé(s) : {', '.join(crees)}. "
+              "Mot de passe provisoire, à changer à la première connexion.", "ok")
+    else:
+        flash("Aucun compte à créer : tous les enseignants de l'emploi du temps en ont déjà un.", "ok")
+    return redirect(url_for("admin_comptes"))
 
 
 @app.route("/admin/comptes/<int:uid>/mot-de-passe", methods=["POST"])
@@ -944,7 +1024,8 @@ def admin_compte_mdp(uid):
     if len(mdp) < MDP_MIN:
         flash(f"Le mot de passe doit faire au moins {MDP_MIN} caractères.", "ko")
     else:
-        db().execute("UPDATE utilisateur SET mot_de_passe = ? WHERE id = ?", (generate_password_hash(mdp), uid))
+        db().execute("UPDATE utilisateur SET mot_de_passe = ?, mdp_provisoire = 1 WHERE id = ?",
+                     (generate_password_hash(mdp), uid))
         journaliser("reinitialisation_mot_de_passe", u["identifiant"])
         db().commit()
         flash(f"Mot de passe de {u['identifiant']} réinitialisé.", "ok")
