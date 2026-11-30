@@ -1,5 +1,5 @@
 /* Empreinte depuis le site : envoie une demande au lecteur du Pi et suit son avancement.
-   Utilisé sur la page Étudiants (enregistrer une empreinte) et sur la page de connexion. */
+   Utilisé pour enregistrer une empreinte (étudiants, enseignants, admin) et pour se connecter. */
 const Empreinte = (() => {
   const CSRF = document.querySelector('meta[name="csrf"]').content;
 
@@ -56,18 +56,20 @@ const Empreinte = (() => {
     };
   }
 
-  /* Bouton qui lance une demande ; il devient « Annuler » pendant qu'elle tourne. */
+  /* Bouton qui lance une demande ; il devient « Annuler » pendant qu'elle tourne.
+     options() est appelée à chaque clic : { base, corps, apres(etat) }. */
   function bouton(btn, zone, options) {
     const libelle = btn.textContent;
     let encours = null;
     btn.addEventListener('click', () => {
       if (encours) { encours.annuler(); return; }
+      const opts = options();
       btn.textContent = 'Annuler';
       zone.hidden = false;
       encours = lancer({
-        ...options(),
+        base: opts.base, corps: opts.corps,
         message(texte, classe) { zone.textContent = texte; zone.className = `empreinte-msg ${classe}`; },
-        fin(etat) { encours = null; btn.textContent = libelle; options().apres?.(etat); },
+        fin(etat) { encours = null; btn.textContent = libelle; opts.apres?.(etat); },
       });
     });
   }
@@ -75,33 +77,32 @@ const Empreinte = (() => {
   return { bouton };
 })();
 
-/* Page Étudiants (admin) */
+/* Boutons génériques : data-empreinte-api, data-corps (JSON), data-msg (id de la zone), data-recharger */
+document.querySelectorAll('[data-empreinte-api]').forEach(btn => {
+  Empreinte.bouton(btn, document.getElementById(btn.dataset.msg), () => ({
+    base: btn.dataset.empreinteApi,
+    corps: JSON.parse(btn.dataset.corps || '{}'),
+    apres(e) { if (e.statut === 'ok' && btn.dataset.recharger) setTimeout(() => location.reload(), 1200); },
+  }));
+});
+
+/* Page Étudiants : nouvel étudiant, la position obtenue remplit le champ du formulaire. */
 (() => {
   const form = document.getElementById('form-ajout');
   if (!form) return;
-  const base = form.dataset.api;
-
-  // Nouvel étudiant : la position obtenue remplit le champ du formulaire.
   Empreinte.bouton(document.getElementById('btn-empreinte'), document.getElementById('msg-empreinte'), () => ({
-    base, corps: {},
+    base: form.dataset.api, corps: {},
     apres(e) { if (e.statut === 'ok') form.elements.empreinte_id.value = e.position; },
   }));
-
-  // Étudiant déjà inscrit : refaire son empreinte, puis recharger la liste.
-  document.querySelectorAll('.btn-refaire').forEach(btn => {
-    Empreinte.bouton(btn, document.getElementById(`msg-${btn.dataset.eid}`), () => ({
-      base, corps: { etudiant_id: Number(btn.dataset.eid) },
-      apres(e) { if (e.statut === 'ok') setTimeout(() => location.reload(), 1200); },
-    }));
-  });
 })();
 
-/* Page de connexion (étudiants uniquement) */
+/* Page de connexion : l'identifiant (s'il est écrit) part avec la demande ; obligatoire pendant un cours. */
 (() => {
   const btn = document.getElementById('btn-connexion-empreinte');
   if (!btn) return;
+  const champ = document.querySelector('input[name="identifiant"]');
   Empreinte.bouton(btn, document.getElementById('msg-connexion-empreinte'), () => ({
-    base: btn.dataset.api, corps: {},
+    base: btn.dataset.api, corps: { identifiant: champ ? champ.value.trim() : '' },
     apres(e) { if (e.statut === 'connecte') location.href = e.redirection; },
   }));
 })();

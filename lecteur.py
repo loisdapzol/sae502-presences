@@ -1,10 +1,14 @@
 """Service lecteur d'empreintes (tourne en permanence sur le Pi, lancé par systemd).
 
-Il ne lit le capteur que pendant un appel ouvert par un enseignant depuis le site,
-et enregistre chaque doigt reconnu comme pointage du cours de cet appel.
-Il traite aussi les demandes envoyées par le site (table lecteur_demande) :
-- « enrolement » : l'admin enregistre l'empreinte d'un étudiant depuis la page Étudiants ;
-- « connexion » : un étudiant se connecte au site avec son empreinte.
+- Ouvre tout seul l'appel de chaque cours (AVANCE_APPEL avant le début) et le ferme
+  15 min après la fin : l'enseignant n'a rien à lancer.
+- Pendant un appel, chaque doigt reconnu est enregistré comme pointage du cours de l'étudiant,
+  « présent » ou « en retard » selon le seuil choisi par l'enseignant (page Appel du site).
+- Traite les demandes envoyées par le site (table lecteur_demande) :
+  « enrolement » : enregistrer l'empreinte d'un étudiant, d'un enseignant ou d'un admin ;
+  « connexion »  : se connecter au site avec son empreinte. Pendant un appel, la personne doit
+                   d'abord écrire son identifiant : le doigt ne connecte que si c'est le sien,
+                   et il compte quand même pour le pointage.
 """
 import os
 import sqlite3
@@ -15,8 +19,9 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("PRESENCES_DB", os.path.join(BASE, "presences.db"))
 PORT = os.environ.get("LECTEUR_PORT", "/dev/ttyUSB0")
 VITESSE = int(os.environ.get("LECTEUR_VITESSE", "57600"))
-SEUIL_RETARD = timedelta(minutes=10)    # après le début du cours (ou de l'appel s'il a été lancé en retard)
-FERMETURE_AUTO = timedelta(minutes=15)  # l'appel se ferme seul 15 min après la fin du cours
+SEUIL_RETARD_DEFAUT = 10                # minutes, si l'enseignant n'a rien choisi
+AVANCE_APPEL = timedelta(minutes=10)    # l'appel s'ouvre tout seul 10 min avant le début du cours
+FERMETURE_AUTO = timedelta(minutes=15)  # et se ferme 15 min après la fin
 PAUSE_APRES_DOIGT = 1.5                 # secondes, le temps de retirer le doigt
 ATTENTE_DOIGT = 30                      # secondes pour poser (ou retirer) le doigt lors d'une demande
 
@@ -39,12 +44,13 @@ def maintenant():
 
 
 def attendre_base():
-    """Le site crée les tables au démarrage : on attend qu'elles existent."""
+    """Le site crée les tables et colonnes au démarrage : on attend qu'elles existent."""
     while True:
         try:
             db.execute("SELECT 1 FROM appel LIMIT 1")
             db.execute("SELECT 1 FROM lecteur_etat LIMIT 1")
-            db.execute("SELECT 1 FROM lecteur_demande LIMIT 1")
+            db.execute("SELECT identifiant, utilisateur_id, resultat_utilisateur_id FROM lecteur_demande LIMIT 1")
+            db.execute("SELECT empreinte_id, seuil_retard, enseignant_ade FROM utilisateur LIMIT 1")
             return
         except sqlite3.OperationalError:
             journal("Base pas encore prête, nouvel essai dans 3 s")
@@ -87,18 +93,109 @@ def concerne(groupes_cours, groupe_etudiant):
     return not gs or bool(set(gs) & ancetres(groupe_etudiant))
 
 
-def appel_en_cours():
-    a = db.execute(
-        "SELECT a.id, a.seance_id, a.ouvert_le, s.debut, s.fin, s.salle, s.groupe, s.intitule "
-        "FROM appel a JOIN seance s ON s.id = a.seance_id WHERE a.actif = 1 ORDER BY a.id DESC LIMIT 1"
-    ).fetchone()
-    if a and datetime.fromisoformat(a["fin"]) + FERMETURE_AUTO < maintenant():
-        db.execute("UPDATE appel SET actif = 0, ferme_le = ?, ferme_par = 'automatique' WHERE id = ?",
-                   (maintenant().isoformat(), a["id"]))
-        db.commit()
-        journal("Appel fermé automatiquement (cours terminé)")
-        return None
-    return a
+# ---------------------------------------------------------------- appels automatiques
+_dernier_controle = 0.0
+
+
+def gerer_appels():
+    """Toutes les 5 s : ferme les appels des cours finis, ouvre ceux des cours qui commencent.
+    Un cours dont l'appel a déjà été ouvert (puis fermé par l'enseignant) n'est pas rouvert."""
+    global _dernier_controle
+    if time.monotonic() - _dernier_controle < 5:
+        return
+    _dernier_controle = time.monotonic()
+    now = maintenant()
+    db.execute("UPDATE appel SET actif = 0, ferme_le = ?, ferme_par = 'automatique' "
+               "WHERE actif = 1 AND seance_id IN (SELECT id FROM seance WHERE fin < ?)",
+               (now.isoformat(), (now - FERMETURE_AUTO).isoformat()))
+    ouverts = db.execute(
+        "INSERT INTO appel (seance_id, ouvert_par, ouvert_le, actif) "
+        "SELECT s.id, 'automatique', ?, 1 FROM seance s WHERE s.debut <= ? AND s.fin > ? "
+        "AND NOT EXISTS (SELECT 1 FROM appel a WHERE a.seance_id = s.id)",
+        (now.isoformat(), (now + AVANCE_APPEL).isoformat(), now.isoformat())).rowcount
+    db.commit()
+    if ouverts:
+        journal(f"{ouverts} appel(s) ouvert(s) automatiquement")
+
+
+def appels_en_cours():
+    return db.execute(
+        "SELECT a.id, a.seance_id, a.ouvert_par, a.ouvert_le, s.debut, s.fin, s.salle, s.groupe, "
+        "s.intitule, s.enseignant FROM appel a JOIN seance s ON s.id = a.seance_id "
+        "WHERE a.actif = 1 ORDER BY s.debut").fetchall()
+
+
+def seuil_retard(a):
+    """Seuil choisi par l'enseignant du cours (nom ADE) ou par celui qui a lancé l'appel."""
+    noms = [n.strip() for n in (a["enseignant"] or "").split(",") if n.strip()]
+    condition = "identifiant = ?" + (f" OR enseignant_ade IN ({','.join('?' * len(noms))})" if noms else "")
+    r = db.execute(f"SELECT MAX(seuil_retard) FROM utilisateur WHERE role = 'enseignant' "
+                   f"AND seuil_retard IS NOT NULL AND ({condition})", (a["ouvert_par"], *noms)).fetchone()
+    return timedelta(minutes=r[0] if r and r[0] is not None else SEUIL_RETARD_DEFAUT)
+
+
+# ---------------------------------------------------------------- à qui est ce doigt ?
+def proprietaire(position):
+    """('etudiant', ligne etudiant), ('personnel', ligne utilisateur) ou (None, None)."""
+    if position < 0:
+        return None, None
+    e = db.execute("SELECT * FROM etudiant WHERE empreinte_id = ?", (position,)).fetchone()
+    if e is not None:
+        return "etudiant", e
+    u = db.execute("SELECT * FROM utilisateur WHERE empreinte_id = ? AND role != 'etudiant'", (position,)).fetchone()
+    if u is not None:
+        return "personnel", u
+    return None, None
+
+
+def libelle(type_, ligne):
+    return f"{ligne['prenom']} {ligne['nom']}" if type_ == "etudiant" else ligne["identifiant"]
+
+
+def compte_de(type_, ligne):
+    if type_ == "personnel":
+        return ligne
+    if type_ == "etudiant":
+        return db.execute("SELECT * FROM utilisateur WHERE role = 'etudiant' AND etudiant_id = ?",
+                          (ligne["id"],)).fetchone()
+    return None
+
+
+# ---------------------------------------------------------------- pointage
+def pointer(appels, position):
+    sid0 = appels[0]["seance_id"]
+    if position < 0:
+        evenement(sid0, None, "inconnu", "Empreinte inconnue : réessaie ou va voir l'enseignant")
+        return
+    type_, e = proprietaire(position)
+    if type_ is None:
+        evenement(sid0, None, "inconnu", f"Empreinte n° {position} enregistrée mais liée à personne")
+        return
+    if type_ == "personnel":
+        evenement(sid0, None, "info", f"{e['identifiant']} : empreinte du personnel, pas de pointage")
+        return
+    nom = libelle(type_, e)
+    les_miens = [a for a in appels if concerne(a["groupe"], e["groupe"])]
+    if not les_miens:
+        evenement(sid0, e["id"], "refus", f"{nom} n'a pas cours en ce moment (groupe {e['groupe'] or '—'})")
+        return
+    a = les_miens[0]
+    sid = a["seance_id"]
+    if db.execute("SELECT 1 FROM pointage WHERE etudiant_id = ? AND seance_id = ?", (e["id"], sid)).fetchone():
+        evenement(sid, e["id"], "deja", f"{nom} : déjà pointé")
+        return
+    now = maintenant()
+    # Appel automatique : on compte depuis le début du cours. Appel lancé à la main après le début :
+    # on compte depuis l'heure où l'enseignant l'a lancé.
+    reference = datetime.fromisoformat(a["debut"])
+    if a["ouvert_par"] != "automatique":
+        reference = max(reference, datetime.fromisoformat(a["ouvert_le"]))
+    statut = "present" if now <= reference + seuil_retard(a) else "retard"
+    db.execute("INSERT INTO pointage (etudiant_id, seance_id, salle, horodatage, statut) VALUES (?, ?, ?, ?, ?)",
+               (e["id"], sid, a["salle"], now.isoformat(), statut))
+    db.commit()
+    evenement(sid, e["id"], statut,
+              f"{nom} : {'présent' if statut == 'present' else 'en retard'} ({now.strftime('%H:%M')})")
 
 
 def ouvrir_capteur():
@@ -107,33 +204,6 @@ def ouvrir_capteur():
     if not capteur.verifyPassword():
         raise RuntimeError("le capteur refuse le mot de passe")
     return capteur
-
-
-def traiter_doigt(capteur, a):
-    capteur.convertImage(0x01)
-    position, _score = capteur.searchTemplate()
-    sid = a["seance_id"]
-    if position == -1:
-        evenement(sid, None, "inconnu", "Empreinte inconnue : réessaie ou va voir l'enseignant")
-        return
-    e = db.execute("SELECT * FROM etudiant WHERE empreinte_id = ?", (position,)).fetchone()
-    if e is None:
-        evenement(sid, None, "inconnu", f"Empreinte n° {position} enregistrée mais liée à aucun étudiant")
-        return
-    nom = f"{e['prenom']} {e['nom']}"
-    if db.execute("SELECT 1 FROM pointage WHERE etudiant_id = ? AND seance_id = ?", (e["id"], sid)).fetchone():
-        evenement(sid, e["id"], "deja", f"{nom} : déjà pointé")
-        return
-    if not concerne(a["groupe"], e["groupe"]):
-        evenement(sid, e["id"], "refus", f"{nom} n'est pas inscrit à ce cours (groupe {e['groupe'] or '—'})")
-        return
-    now = maintenant()
-    reference = max(datetime.fromisoformat(a["debut"]), datetime.fromisoformat(a["ouvert_le"]))
-    statut = "present" if now <= reference + SEUIL_RETARD else "retard"
-    db.execute("INSERT INTO pointage (etudiant_id, seance_id, salle, horodatage, statut) VALUES (?, ?, ?, ?, ?)",
-               (e["id"], sid, a["salle"], now.isoformat(), statut))
-    db.commit()
-    evenement(sid, e["id"], statut, f"{nom} : {'présent' if statut == 'present' else 'en retard'}")
 
 
 # ---------------------------------------------------------------- demandes envoyées par le site
@@ -191,7 +261,8 @@ def attendre_retrait(capteur, d):
 
 def position_libre(capteur):
     """Première position vide dans le capteur ET pas déjà attribuée dans la base."""
-    prises = {r[0] for r in db.execute("SELECT empreinte_id FROM etudiant")}
+    prises = {r[0] for r in db.execute("SELECT empreinte_id FROM etudiant UNION "
+                                       "SELECT empreinte_id FROM utilisateur WHERE empreinte_id IS NOT NULL")}
     capacite = capteur.getStorageCapacity()
     for page in range((capacite + 255) // 256):
         for i, occupee in enumerate(capteur.getTemplateIndex(page)):
@@ -201,15 +272,24 @@ def position_libre(capteur):
     raise RuntimeError("capteur plein")
 
 
+def est_la_cible(d, type_, ligne):
+    return ((type_ == "etudiant" and ligne["id"] == d["etudiant_id"]) or
+            (type_ == "personnel" and ligne["id"] == d["utilisateur_id"]))
+
+
 def associer(capteur, d, position):
-    """Pour un étudiant déjà inscrit : remplace son ancienne empreinte par la nouvelle."""
-    if d["etudiant_id"] is None:
+    """Compte existant (étudiant ou personnel) : remplace son ancienne empreinte par la nouvelle."""
+    if d["etudiant_id"] is not None:
+        table, ident = "etudiant", d["etudiant_id"]
+    elif d["utilisateur_id"] is not None:
+        table, ident = "utilisateur", d["utilisateur_id"]
+    else:
+        return   # nouvel étudiant : le site enregistre la position avec le formulaire
+    r = db.execute(f"SELECT empreinte_id FROM {table} WHERE id = ?", (ident,)).fetchone()
+    if r is None:
         return
-    e = db.execute("SELECT * FROM etudiant WHERE id = ?", (d["etudiant_id"],)).fetchone()
-    if e is None:
-        return
-    ancienne = e["empreinte_id"]
-    db.execute("UPDATE etudiant SET empreinte_id = ? WHERE id = ?", (position, e["id"]))
+    ancienne = r[0]
+    db.execute(f"UPDATE {table} SET empreinte_id = ? WHERE id = ?", (position, ident))
     db.commit()
     if ancienne is not None and ancienne != position:
         try:
@@ -224,11 +304,11 @@ def enrolement(capteur, d):
     capteur.convertImage(0x01)
     deja, _score = capteur.searchTemplate()
     if deja >= 0:
-        e = db.execute("SELECT * FROM etudiant WHERE empreinte_id = ?", (deja,)).fetchone()
-        if e is not None and e["id"] != d["etudiant_id"]:
-            terminer(d, "echec", f"Ce doigt est déjà enregistré pour {e['prenom']} {e['nom']} (position {deja}).")
+        type_, ligne = proprietaire(deja)
+        if type_ is not None and not est_la_cible(d, type_, ligne):
+            terminer(d, "echec", f"Ce doigt est déjà enregistré pour {libelle(type_, ligne)} (position {deja}).")
             return
-        associer(capteur, d, deja)   # empreinte déjà dans le capteur mais libre : on la réutilise
+        associer(capteur, d, deja)   # déjà dans le capteur et libre (ou déjà à cette personne) : on garde
         terminer(d, "ok", f"Empreinte déjà présente dans le capteur : position {deja} réutilisée.", position=deja)
         return
     etape(d, "Retire le doigt…")
@@ -247,16 +327,22 @@ def enrolement(capteur, d):
 
 
 def connexion_empreinte(capteur, d):
+    """Hors appel : le lecteur attend le doigt et reconnaît directement la personne."""
     etape(d, "Pose ton doigt sur le lecteur")
     attendre_doigt(capteur, d)
     capteur.convertImage(0x01)
     position, _score = capteur.searchTemplate()
-    e = db.execute("SELECT * FROM etudiant WHERE empreinte_id = ?", (position,)).fetchone() \
-        if position >= 0 else None
-    if e is None:
+    type_, ligne = proprietaire(position)
+    if type_ is None:
         terminer(d, "echec", "Empreinte inconnue : réessaie ou connecte-toi avec ton mot de passe.")
         return
-    terminer(d, "ok", "Empreinte reconnue.", resultat_etudiant_id=e["id"])
+    compte = compte_de(type_, ligne)
+    if compte is None:
+        terminer(d, "echec", "Empreinte reconnue, mais tu n'as pas encore de compte : demande à l'administration.")
+    elif d["identifiant"] and compte["identifiant"] != d["identifiant"]:
+        terminer(d, "echec", "Cette empreinte ne correspond pas à cet identifiant.")
+    else:
+        terminer(d, "ok", "Empreinte reconnue.", resultat_utilisateur_id=compte["id"])
 
 
 def traiter_demande(capteur, d):
@@ -273,6 +359,34 @@ def traiter_demande(capteur, d):
     time.sleep(PAUSE_APRES_DOIGT)
 
 
+def connexion_pendant_appel(d):
+    """Pendant un appel, on ne bloque pas le lecteur : la demande attend le doigt de CETTE personne."""
+    if not d["identifiant"]:
+        terminer(d, "echec", "Un cours est en cours : écris ton identifiant, puis réessaie.")
+    else:
+        etape(d, "Pose ton doigt sur le lecteur")
+
+
+def connecter_si_attendu(position):
+    type_, ligne = proprietaire(position)
+    compte = compte_de(type_, ligne)
+    if compte is None:
+        return
+    d = db.execute("SELECT * FROM lecteur_demande WHERE type = 'connexion' AND statut = 'en_cours' "
+                   "AND identifiant = ? ORDER BY id DESC LIMIT 1", (compte["identifiant"],)).fetchone()
+    if d is not None:
+        terminer(d, "ok", "Empreinte reconnue.", resultat_utilisateur_id=compte["id"])
+
+
+def expirer_connexions():
+    limite = (maintenant() - timedelta(seconds=ATTENTE_DOIGT)).isoformat()
+    db.execute("UPDATE lecteur_demande SET statut = 'expire', etape = 'Temps écoulé : aucun doigt détecté.', "
+               "termine_le = ? WHERE type = 'connexion' AND statut = 'en_cours' AND cree_le < ?",
+               (maintenant().isoformat(), limite))
+    db.commit()
+
+
+# ---------------------------------------------------------------- boucle principale
 def main():
     attendre_base()
     journal(f"Service lecteur démarré (capteur {PORT}, base {DB_PATH})")
@@ -289,18 +403,27 @@ def main():
                          forcer=True)
                     time.sleep(5)
                     continue
+            gerer_appels()
+            appels = appels_en_cours()
             d = prendre_demande()
             if d is not None:
-                traiter_demande(capteur, d)
+                if d["type"] == "connexion" and appels:
+                    connexion_pendant_appel(d)
+                else:
+                    traiter_demande(capteur, d)
                 continue
-            a = appel_en_cours()
-            if a is None:
-                etat(True, "Lecteur prêt, en attente d'un appel")
+            if not appels:
+                etat(True, "Lecteur prêt, en attente du prochain cours")
                 time.sleep(0.5)
                 continue
-            etat(True, f"Appel en cours : {a['intitule'] or 'cours'} ({a['salle']})")
+            expirer_connexions()
+            noms = ", ".join(f"{a['intitule'] or 'cours'} ({a['salle']})" for a in appels)
+            etat(True, f"Appel en cours : {noms}")
             if capteur.readImage():
-                traiter_doigt(capteur, a)
+                capteur.convertImage(0x01)
+                position, _score = capteur.searchTemplate()
+                connecter_si_attendu(position)
+                pointer(appels, position)
                 time.sleep(PAUSE_APRES_DOIGT)
             else:
                 time.sleep(0.1)

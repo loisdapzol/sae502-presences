@@ -129,7 +129,7 @@ CREATE TABLE IF NOT EXISTS lecteur_demande (
   statut TEXT NOT NULL DEFAULT 'attente',  -- attente, en_cours, ok, echec, annule, expire, utilise
   etape TEXT,                     -- message affiché sur la page
   position INTEGER,               -- enrôlement : position de l'empreinte dans le capteur
-  resultat_etudiant_id INTEGER,   -- connexion : étudiant reconnu
+  resultat_etudiant_id INTEGER,   -- (ancienne version, plus utilisé)
   termine_le TEXT
 );
 CREATE TABLE IF NOT EXISTS lecteur_evenement (
@@ -172,6 +172,13 @@ def init_db():
         if col not in colonnes(conn, "seance"):
             conn.execute(f"ALTER TABLE seance ADD COLUMN {col} TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_seance_uid ON seance(uid_ade)")
+    for col, typ in (("empreinte_id", "INTEGER"), ("seuil_retard", "INTEGER")):
+        if col not in colonnes(conn, "utilisateur"):
+            conn.execute(f"ALTER TABLE utilisateur ADD COLUMN {col} {typ}")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_utilisateur_empreinte ON utilisateur(empreinte_id)")
+    for col, typ in (("utilisateur_id", "INTEGER"), ("identifiant", "TEXT"), ("resultat_utilisateur_id", "INTEGER")):
+        if col not in colonnes(conn, "lecteur_demande"):
+            conn.execute(f"ALTER TABLE lecteur_demande ADD COLUMN {col} {typ}")
     if "enseignant_ade" not in colonnes(conn, "utilisateur"):
         conn.execute("ALTER TABLE utilisateur ADD COLUMN enseignant_ade TEXT")   # nom tel qu'écrit dans ADE
     if "mdp_provisoire" not in colonnes(conn, "utilisateur"):
@@ -428,7 +435,8 @@ def mot_de_passe():
             db().commit()
             flash("Mot de passe modifié.", "ok")
             return redirect(url_for("accueil"))
-    return render_template("mot_de_passe.html")
+    moi = db().execute("SELECT * FROM utilisateur WHERE id = ?", (session["uid"],)).fetchone()
+    return render_template("mot_de_passe.html", moi=moi)
 
 
 # ---------------------------------------------------------------- créneaux (règles communes)
@@ -1037,20 +1045,29 @@ FERMETURE_AUTO = timedelta(minutes=15)   # l'appel se ferme seul 15 min après l
 LECTEUR_HORS_LIGNE = 15                  # secondes sans nouvelles du service lecteur
 
 
+AVANCE_APPEL = timedelta(minutes=10)     # l'appel s'ouvre tout seul 10 min avant le début du cours
+SEUIL_RETARD_DEFAUT = 10                 # minutes, si l'enseignant n'a rien choisi
+
+
 def fermer_appels_expires():
+    """Ferme les appels des cours finis et ouvre tout seul ceux des cours qui commencent
+    (même règle que le service lecteur, pour que la page soit à jour même s'il est arrêté).
+    Un cours dont l'appel a déjà été ouvert puis terminé par l'enseignant n'est pas rouvert."""
     now = maintenant()
-    for a in db().execute("SELECT a.id, s.fin FROM appel a JOIN seance s ON s.id = a.seance_id "
-                          "WHERE a.actif = 1").fetchall():
-        if datetime.fromisoformat(a["fin"]) + FERMETURE_AUTO < now:
-            db().execute("UPDATE appel SET actif = 0, ferme_le = ?, ferme_par = 'automatique' WHERE id = ?",
-                         (now.isoformat(), a["id"]))
+    db().execute("UPDATE appel SET actif = 0, ferme_le = ?, ferme_par = 'automatique' "
+                 "WHERE actif = 1 AND seance_id IN (SELECT id FROM seance WHERE fin < ?)",
+                 (now.isoformat(), (now - FERMETURE_AUTO).isoformat()))
+    db().execute("INSERT INTO appel (seance_id, ouvert_par, ouvert_le, actif) "
+                 "SELECT s.id, 'automatique', ?, 1 FROM seance s WHERE s.debut <= ? AND s.fin > ? "
+                 "AND NOT EXISTS (SELECT 1 FROM appel a WHERE a.seance_id = s.id)",
+                 (now.isoformat(), (now + AVANCE_APPEL).isoformat(), now.isoformat()))
     db().commit()
 
 
-def appel_actif():
+def appels_actifs():
     return db().execute(
         "SELECT a.*, s.intitule, s.salle, s.debut, s.fin FROM appel a JOIN seance s ON s.id = a.seance_id "
-        "WHERE a.actif = 1 ORDER BY a.id DESC LIMIT 1").fetchone()
+        "WHERE a.actif = 1 ORDER BY s.debut").fetchall()
 
 
 def etat_lecteur():
@@ -1073,7 +1090,28 @@ def appel_liste():
                            (now.date().isoformat(),)).fetchall()
     lignes = [{"s": s, "termine": datetime.fromisoformat(s["fin"]) + FERMETURE_AUTO < now,
                "n": compter(bilan_seance(s))} for s in seances]
-    return render_template("appel_liste.html", lignes=lignes, actif=appel_actif(), lecteur=etat_lecteur())
+    actifs = appels_actifs()
+    moi = db().execute("SELECT * FROM utilisateur WHERE id = ?", (session["uid"],)).fetchone()
+    return render_template("appel_liste.html", lignes=lignes, actifs=actifs,
+                           ids_actifs={a["seance_id"] for a in actifs}, lecteur=etat_lecteur(), moi=moi,
+                           seuil=moi["seuil_retard"] if moi["seuil_retard"] is not None else SEUIL_RETARD_DEFAUT)
+
+
+@app.route("/appel/reglages", methods=["POST"])
+@connexion_requise("enseignant")
+def appel_reglages():
+    try:
+        seuil = int(request.form.get("seuil_retard", ""))
+    except ValueError:
+        seuil = -1
+    if not 0 <= seuil <= 120:
+        flash("Le seuil de retard doit être entre 0 et 120 minutes.", "ko")
+    else:
+        db().execute("UPDATE utilisateur SET seuil_retard = ? WHERE id = ?", (seuil, session["uid"]))
+        journaliser("seuil_retard", f"{seuil} min")
+        db().commit()
+        flash(f"Tes étudiants seront notés en retard après {seuil} minute(s).", "ok")
+    return redirect(url_for("appel_liste"))
 
 
 @app.route("/appel/<int:sid>/ouvrir", methods=["POST"])
@@ -1084,10 +1122,10 @@ def appel_ouvrir(sid):
     if datetime.fromisoformat(s["fin"]) + FERMETURE_AUTO < now:
         flash("Ce cours est terminé : l'appel ne peut plus être lancé.", "ko")
         return redirect(url_for("appel_liste"))
-    db().execute("UPDATE appel SET actif = 0, ferme_le = ?, ferme_par = ? WHERE actif = 1",
-                 (now.isoformat(), session["identifiant"]))
-    db().execute("INSERT INTO appel (seance_id, ouvert_par, ouvert_le, actif) VALUES (?,?,?,1)",
-                 (sid, session["identifiant"], now.isoformat()))
+    # Plusieurs cours peuvent avoir leur appel ouvert en même temps (chaque étudiant pointe pour le sien).
+    db().execute("INSERT INTO appel (seance_id, ouvert_par, ouvert_le, actif) SELECT ?, ?, ?, 1 "
+                 "WHERE NOT EXISTS (SELECT 1 FROM appel WHERE seance_id = ? AND actif = 1)",
+                 (sid, session["identifiant"], now.isoformat(), sid))
     journaliser("ouverture_appel", f"séance {sid} {s['intitule'] or 'cours'} {s['salle']}")
     db().commit()
     return redirect(url_for("appel_direct", sid=sid))
@@ -1153,18 +1191,24 @@ def expirer_demandes():
     db().commit()
 
 
-def creer_demande(type_, etudiant_id=None):
-    """Renvoie (id, None) ou (None, message d'erreur)."""
+def creer_demande(type_, etudiant_id=None, utilisateur_id=None, identifiant=None):
+    """Renvoie (id, None) ou (None, message d'erreur).
+    Pendant un appel : pas d'enregistrement d'empreinte, et la connexion demande l'identifiant
+    (le doigt ne connecte que la personne qui l'a écrit, et compte quand même pour le pointage)."""
     fermer_appels_expires()
     expirer_demandes()
     if not etat_lecteur()["connecte"]:
         return None, "Le lecteur d'empreintes n'est pas connecté au Pi."
-    if appel_actif():
-        return None, "Un appel est en cours : le lecteur sert au pointage, réessaie après l'appel."
+    if appels_actifs():
+        if type_ == "enrolement":
+            return None, "Un appel est en cours : le lecteur sert au pointage, réessaie après le cours."
+        if not identifiant:
+            return None, "Un cours est en cours : écris d'abord ton identifiant, puis clique sur le bouton."
     if db().execute("SELECT 1 FROM lecteur_demande WHERE statut IN ('attente', 'en_cours')").fetchone():
         return None, "Le lecteur est déjà occupé, réessaie dans quelques secondes."
-    cur = db().execute("INSERT INTO lecteur_demande (type, cree_le, etudiant_id, etape) VALUES (?,?,?,?)",
-                       (type_, maintenant().isoformat(), etudiant_id, "En attente du lecteur…"))
+    cur = db().execute("INSERT INTO lecteur_demande (type, cree_le, etudiant_id, utilisateur_id, identifiant, etape) "
+                       "VALUES (?,?,?,?,?,?)", (type_, maintenant().isoformat(), etudiant_id, utilisateur_id,
+                                                identifiant or None, "En attente du lecteur…"))
     db().commit()
     return cur.lastrowid, None
 
@@ -1183,15 +1227,17 @@ def annuler_demande(did):
 @connexion_requise("admin")
 def api_empreinte_creer():
     data = request.get_json(silent=True) or {}
-    eid = data.get("etudiant_id")
-    if eid is not None:
-        e = db().execute("SELECT * FROM etudiant WHERE id = ?", (eid,)).fetchone()
-        if e is None:
-            return erreur_json("Étudiant introuvable.", 404)
-    did, erreur = creer_demande("enrolement", eid)
+    eid, uid = data.get("etudiant_id"), data.get("utilisateur_id")
+    if eid is not None and db().execute("SELECT 1 FROM etudiant WHERE id = ?", (eid,)).fetchone() is None:
+        return erreur_json("Étudiant introuvable.", 404)
+    if uid is not None and db().execute("SELECT 1 FROM utilisateur WHERE id = ? AND role != 'etudiant'",
+                                        (uid,)).fetchone() is None:
+        return erreur_json("Compte introuvable.", 404)
+    did, erreur = creer_demande("enrolement", etudiant_id=eid, utilisateur_id=uid if eid is None else None)
     if erreur:
         return erreur_json(erreur, 409)
-    journaliser("enrolement_empreinte", f"demande {did}" + (f", étudiant {eid}" if eid else ", nouvel étudiant"))
+    cible = f"étudiant {eid}" if eid else (f"compte {uid}" if uid else "nouvel étudiant")
+    journaliser("enrolement_empreinte", f"demande {did}, {cible}")
     db().commit()
     return jsonify(id=did)
 
@@ -1213,9 +1259,41 @@ def api_empreinte_annuler(did):
     return jsonify(ok=True)
 
 
+@app.route("/mon-empreinte", methods=["POST"])
+@connexion_requise(("admin", "enseignant"))
+def mon_empreinte_creer():
+    did, erreur = creer_demande("enrolement", utilisateur_id=session["uid"])
+    if erreur:
+        return erreur_json(erreur, 409)
+    journaliser("enrolement_empreinte", f"demande {did}, sa propre empreinte")
+    db().commit()
+    return jsonify(id=did)
+
+
+@app.route("/mon-empreinte/<int:did>")
+@connexion_requise(("admin", "enseignant"))
+def mon_empreinte_etat(did):
+    expirer_demandes()
+    d = db().execute("SELECT * FROM lecteur_demande WHERE id = ? AND utilisateur_id = ?",
+                     (did, session["uid"])).fetchone()
+    if d is None:
+        abort(404)
+    return jsonify(demande_json(d))
+
+
+@app.route("/mon-empreinte/<int:did>/annuler", methods=["POST"])
+@connexion_requise(("admin", "enseignant"))
+def mon_empreinte_annuler(did):
+    if db().execute("SELECT 1 FROM lecteur_demande WHERE id = ? AND utilisateur_id = ?",
+                    (did, session["uid"])).fetchone():
+        annuler_demande(did)
+    return jsonify(ok=True)
+
+
 @app.route("/login/empreinte", methods=["POST"])
 def login_empreinte_creer():
-    did, erreur = creer_demande("connexion")
+    identifiant = str((request.get_json(silent=True) or {}).get("identifiant", "")).strip()[:40]
+    did, erreur = creer_demande("connexion", identifiant=identifiant)
     if erreur:
         return erreur_json(erreur, 409)
     session["demande_connexion"] = did   # seul ce navigateur pourra utiliser le résultat
@@ -1232,17 +1310,16 @@ def login_empreinte_etat(did):
         abort(404)
     if d["statut"] != "ok":
         return jsonify(demande_json(d))
-    # Empreinte reconnue : uniquement un compte ÉTUDIANT (les profs et l'admin n'ont pas d'empreinte).
+    # Empreinte reconnue : le service lecteur a trouvé le compte (étudiant, enseignant ou admin).
     db().execute("UPDATE lecteur_demande SET statut = 'utilise' WHERE id = ?", (did,))
-    u = db().execute("SELECT * FROM utilisateur WHERE role = 'etudiant' AND etudiant_id = ?",
-                     (d["resultat_etudiant_id"],)).fetchone()
+    u = db().execute("SELECT * FROM utilisateur WHERE id = ?", (d["resultat_utilisateur_id"],)).fetchone()
     if u is None:
         db().commit()
-        return jsonify(statut="echec", etape="Empreinte reconnue, mais tu n'as pas encore de compte : "
-                                              "demande à l'administration.")
+        return jsonify(statut="echec", etape="Compte introuvable : demande à l'administration.")
     session.clear()
     session.permanent = True
-    session.update(uid=u["id"], identifiant=u["identifiant"], role=u["role"], etudiant_id=u["etudiant_id"])
+    session.update(uid=u["id"], identifiant=u["identifiant"], role=u["role"], etudiant_id=u["etudiant_id"],
+                   mdp_provisoire=bool(u["mdp_provisoire"]))
     journaliser("connexion_empreinte")
     db().commit()
     return jsonify(statut="connecte", etape="Empreinte reconnue, connexion…", redirection=url_for("accueil"))

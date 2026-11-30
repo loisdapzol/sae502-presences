@@ -6,10 +6,13 @@ démarrent tout seuls au boot. Tout se pilote depuis le navigateur.
 
 ## Comment se passe un cours
 
-1. L'enseignant se connecte au site, ouvre **Appel** et clique **Démarrer l'appel** sur son cours.
-2. Les étudiants posent leur doigt sur le lecteur : le pointage est enregistré directement
-   (présent, ou en retard après 10 minutes), et la page de l'enseignant se met à jour en direct.
-3. L'enseignant clique **Terminer l'appel** (sinon l'appel se ferme seul 15 min après la fin du cours).
+1. L'appel s'ouvre **tout seul** 10 minutes avant le début de chaque cours (l'enseignant peut aussi
+   le démarrer plus tôt depuis **Appel**).
+2. Les étudiants posent leur doigt sur le lecteur : le pointage est enregistré avec l'heure
+   (présent, ou en retard après le seuil choisi par l'enseignant dans **Appel**, 10 min par défaut),
+   et la page de l'enseignant se met à jour en direct. Si plusieurs cours ont lieu en même temps,
+   chaque étudiant est pointé pour le sien (d'après son groupe).
+3. L'appel se ferme seul 15 min après la fin du cours (ou plus tôt avec **Terminer l'appel**).
 
 Un étudiant qui n'est pas dans un groupe du cours est refusé ; un doigt posé hors appel est ignoré.
 
@@ -18,10 +21,13 @@ Un étudiant qui n'est pas dans un groupe du cours est refusé ; un doigt posé 
 - **Administration** : calendrier (glisser-déposer), import ADE (.ics), groupes TP/TD, étudiants
   (empreinte enregistrée depuis le site avec le bouton **Empreinte**, ou **Refaire** dans la liste),
   comptes enseignants, corrections de présence avec motif, export CSV, journal.
-- **Enseignant** : lancer et suivre l'appel des cours du jour.
+- **Enseignant** : suivre l'appel des cours du jour, choisir sa politique de retard, enregistrer son
+  empreinte (**Mon compte**) pour se connecter avec.
 - **Étudiant** : son emploi du temps (uniquement ses cours) et son historique de présences.
-  Il peut se connecter avec son mot de passe ou avec son empreinte (bouton sur la page de connexion,
-  réservé aux étudiants ; indisponible pendant un appel, le lecteur servant alors au pointage).
+  Il peut se connecter avec son mot de passe ou avec son empreinte.
+
+Connexion par empreinte (tous les rôles) : hors cours, le doigt suffit ; pendant un appel, il faut
+d'abord écrire son identifiant (le doigt ne connecte que cette personne et compte aussi pour le pointage).
 
 ## Installation sur le Pi (une seule fois)
 

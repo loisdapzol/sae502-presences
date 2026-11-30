@@ -40,7 +40,8 @@
         </td>
         <td class="num">
           {{ e.empreinte_id }}
-          <button type="button" class="secondaire petit btn-refaire" data-eid="{{ e.id }}"
+          <button type="button" class="secondaire petit" data-empreinte-api="{{ url_for('api_empreinte_creer') }}"
+                  data-corps='{"etudiant_id": {{ e.id }}}' data-msg="msg-{{ e.id }}" data-recharger="1"
                   title="Réenregistrer l'empreinte de {{ e.prenom }} {{ e.nom }}">Refaire</button>
           <p id="msg-{{ e.id }}" class="empreinte-msg" hidden></p>
         </td>

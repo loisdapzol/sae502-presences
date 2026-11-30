@@ -5,15 +5,31 @@
 <p class="lecteur-etat {{ 'ok' if lecteur.connecte else 'ko' }}">
   <span class="pastille"></span> Lecteur d'empreintes : {{ lecteur.message }}
 </p>
-{% if actif %}
+<p class="aide">L'appel se lance tout seul 10 minutes avant le début de chaque cours et se ferme 15 minutes après la fin :
+  les étudiants n'ont qu'à poser leur doigt. Tu peux aussi le démarrer plus tôt ou le terminer à la main.</p>
+{% if session.role == 'enseignant' %}
+<section class="carte">
+  <h2>Ma politique de retard</h2>
+  <form method="post" action="{{ url_for('appel_reglages') }}" class="ligne">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <label>En retard après <input name="seuil_retard" type="number" min="0" max="120" value="{{ seuil }}" required></label>
+    <span>minute(s) après le début du cours</span>
+    <button type="submit">Enregistrer</button>
+  </form>
+  {% if not moi.enseignant_ade %}
+  <p class="aide">Ton compte n'est pas relié à ton nom dans l'emploi du temps : ce réglage ne s'applique qu'aux appels que tu lances toi-même.</p>
+  {% endif %}
+</section>
+{% endif %}
+{% for actif in actifs %}
 <section class="carte encours">
   <div>
     <b>Appel en cours</b> · {{ actif.intitule or 'Cours' }} · {{ actif.salle }} · {{ actif.debut|heure }}–{{ actif.fin|heure }}
-    <span class="aide">(lancé par {{ actif.ouvert_par }} à {{ actif.ouvert_le|heure }})</span>
+    <span class="aide">({{ 'ouvert automatiquement' if actif.ouvert_par == 'automatique' else 'lancé par ' ~ actif.ouvert_par }} à {{ actif.ouvert_le|heure }})</span>
   </div>
   <a class="bouton" href="{{ url_for('appel_direct', sid=actif.seance_id) }}">Voir l'appel en direct</a>
 </section>
-{% endif %}
+{% endfor %}
 <section class="carte">
   <h2>Cours d'aujourd'hui</h2>
   {% if lignes %}
@@ -28,7 +44,7 @@
         <td>{{ s.enseignant or '—' }}</td>
         <td class="num">{{ l.n.present + l.n.retard }}</td>
         <td>
-          {% if actif and actif.seance_id == s.id %}
+          {% if s.id in ids_actifs %}
             <a class="bouton" href="{{ url_for('appel_direct', sid=s.id) }}">En cours</a>
           {% elif l.termine %}
             <span class="aide">Terminé</span>
