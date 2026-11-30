@@ -147,3 +147,14 @@ label.case { flex-direction: row; align-items: center; gap: 8px; color: var(--te
 .fil li.fil-inconnu, .fil li.fil-refus { border-left-color: var(--ko); }
 .fil li.nouveau { font-weight: 600; }
 .fil-h { color: var(--doux); font-variant-numeric: tabular-nums; margin-right: 8px; font-weight: 400; }
+
+/* Empreinte depuis le site (enregistrement et connexion) */
+button.secondaire { background: var(--carte); color: var(--accent); border: 1px solid var(--accent); }
+button.petit { padding: 2px 8px; font-size: .8rem; margin-left: 6px; }
+.empreinte-msg { margin: 8px 0 0; padding: 8px 12px; border-radius: 8px; font-size: .9rem; }
+.empreinte-msg.info { background: var(--info-fond); color: var(--info); }
+.empreinte-msg.ok { background: var(--ok-fond); color: var(--ok); }
+.empreinte-msg.ko { background: var(--ko-fond); color: var(--ko); }
+td .empreinte-msg { margin-top: 4px; padding: 4px 8px; font-size: .8rem; text-align: left; }
+.separateur { display: flex; align-items: center; gap: 10px; margin: 16px 0 8px; color: var(--doux); font-size: .85rem; }
+.separateur::before, .separateur::after { content: ""; flex: 1; border-top: 1px solid var(--bord); }

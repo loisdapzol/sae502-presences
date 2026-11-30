@@ -120,6 +120,17 @@ CREATE TABLE IF NOT EXISTS lecteur_etat (
   connecte INTEGER NOT NULL,
   message TEXT
 );
+CREATE TABLE IF NOT EXISTS lecteur_demande (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL CHECK (type IN ('enrolement', 'connexion')),
+  cree_le TEXT NOT NULL,
+  etudiant_id INTEGER,            -- enrôlement : étudiant à (ré)associer, NULL pour un nouvel étudiant
+  statut TEXT NOT NULL DEFAULT 'attente',  -- attente, en_cours, ok, echec, annule, expire, utilise
+  etape TEXT,                     -- message affiché sur la page
+  position INTEGER,               -- enrôlement : position de l'empreinte dans le capteur
+  resultat_etudiant_id INTEGER,   -- connexion : étudiant reconnu
+  termine_le TEXT
+);
 CREATE TABLE IF NOT EXISTS lecteur_evenement (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   horodatage TEXT NOT NULL,
@@ -1041,6 +1052,126 @@ def appel_etat(sid):
         evenements=[{"heure": e["horodatage"][11:19], "type": e["type"], "message": e["message"]}
                     for e in evenements],
     )
+
+
+# ---------------------------------------------------------------- empreintes depuis le site
+# Le capteur n'est ouvert que par le service lecteur (lecteur.py). Le site lui passe des
+# « demandes » par la base : enregistrer une empreinte (admin) ou reconnaître un étudiant
+# qui se connecte. Une seule demande à la fois, et jamais pendant un appel (sinon le doigt
+# posé pour pointer serait pris par la demande).
+DEMANDE_ATTENTE_MAX = timedelta(seconds=40)   # demande jamais prise par le lecteur
+DEMANDE_DUREE_MAX = timedelta(seconds=90)     # demande commencée mais jamais finie
+
+
+def expirer_demandes():
+    now = maintenant()
+    db().execute("UPDATE lecteur_demande SET statut = 'expire', etape = 'Temps écoulé.', termine_le = ? "
+                 "WHERE (statut = 'attente' AND cree_le < ?) OR (statut = 'en_cours' AND cree_le < ?)",
+                 (now.isoformat(), (now - DEMANDE_ATTENTE_MAX).isoformat(),
+                  (now - DEMANDE_DUREE_MAX).isoformat()))
+    db().commit()
+
+
+def creer_demande(type_, etudiant_id=None):
+    """Renvoie (id, None) ou (None, message d'erreur)."""
+    fermer_appels_expires()
+    expirer_demandes()
+    if not etat_lecteur()["connecte"]:
+        return None, "Le lecteur d'empreintes n'est pas connecté au Pi."
+    if appel_actif():
+        return None, "Un appel est en cours : le lecteur sert au pointage, réessaie après l'appel."
+    if db().execute("SELECT 1 FROM lecteur_demande WHERE statut IN ('attente', 'en_cours')").fetchone():
+        return None, "Le lecteur est déjà occupé, réessaie dans quelques secondes."
+    cur = db().execute("INSERT INTO lecteur_demande (type, cree_le, etudiant_id, etape) VALUES (?,?,?,?)",
+                       (type_, maintenant().isoformat(), etudiant_id, "En attente du lecteur…"))
+    db().commit()
+    return cur.lastrowid, None
+
+
+def demande_json(d):
+    return {"id": d["id"], "statut": d["statut"], "etape": d["etape"], "position": d["position"]}
+
+
+def annuler_demande(did):
+    db().execute("UPDATE lecteur_demande SET statut = 'annule', etape = 'Annulé.', termine_le = ? "
+                 "WHERE id = ? AND statut IN ('attente', 'en_cours')", (maintenant().isoformat(), did))
+    db().commit()
+
+
+@app.route("/admin/api/empreinte", methods=["POST"])
+@connexion_requise("admin")
+def api_empreinte_creer():
+    data = request.get_json(silent=True) or {}
+    eid = data.get("etudiant_id")
+    if eid is not None:
+        e = db().execute("SELECT * FROM etudiant WHERE id = ?", (eid,)).fetchone()
+        if e is None:
+            return erreur_json("Étudiant introuvable.", 404)
+    did, erreur = creer_demande("enrolement", eid)
+    if erreur:
+        return erreur_json(erreur, 409)
+    journaliser("enrolement_empreinte", f"demande {did}" + (f", étudiant {eid}" if eid else ", nouvel étudiant"))
+    db().commit()
+    return jsonify(id=did)
+
+
+@app.route("/admin/api/empreinte/<int:did>")
+@connexion_requise("admin")
+def api_empreinte_etat(did):
+    expirer_demandes()
+    d = db().execute("SELECT * FROM lecteur_demande WHERE id = ? AND type = 'enrolement'", (did,)).fetchone()
+    if d is None:
+        abort(404)
+    return jsonify(demande_json(d))
+
+
+@app.route("/admin/api/empreinte/<int:did>/annuler", methods=["POST"])
+@connexion_requise("admin")
+def api_empreinte_annuler(did):
+    annuler_demande(did)
+    return jsonify(ok=True)
+
+
+@app.route("/login/empreinte", methods=["POST"])
+def login_empreinte_creer():
+    did, erreur = creer_demande("connexion")
+    if erreur:
+        return erreur_json(erreur, 409)
+    session["demande_connexion"] = did   # seul ce navigateur pourra utiliser le résultat
+    return jsonify(id=did)
+
+
+@app.route("/login/empreinte/<int:did>")
+def login_empreinte_etat(did):
+    if session.get("demande_connexion") != did:
+        abort(403)
+    expirer_demandes()
+    d = db().execute("SELECT * FROM lecteur_demande WHERE id = ? AND type = 'connexion'", (did,)).fetchone()
+    if d is None:
+        abort(404)
+    if d["statut"] != "ok":
+        return jsonify(demande_json(d))
+    # Empreinte reconnue : uniquement un compte ÉTUDIANT (les profs et l'admin n'ont pas d'empreinte).
+    db().execute("UPDATE lecteur_demande SET statut = 'utilise' WHERE id = ?", (did,))
+    u = db().execute("SELECT * FROM utilisateur WHERE role = 'etudiant' AND etudiant_id = ?",
+                     (d["resultat_etudiant_id"],)).fetchone()
+    if u is None:
+        db().commit()
+        return jsonify(statut="echec", etape="Empreinte reconnue, mais tu n'as pas encore de compte : "
+                                              "demande à l'administration.")
+    session.clear()
+    session.permanent = True
+    session.update(uid=u["id"], identifiant=u["identifiant"], role=u["role"], etudiant_id=u["etudiant_id"])
+    journaliser("connexion_empreinte")
+    db().commit()
+    return jsonify(statut="connecte", etape="Empreinte reconnue, connexion…", redirection=url_for("accueil"))
+
+
+@app.route("/login/empreinte/<int:did>/annuler", methods=["POST"])
+def login_empreinte_annuler(did):
+    if session.get("demande_connexion") == did:
+        annuler_demande(did)
+    return jsonify(ok=True)
 
 
 @app.route("/admin/journal")

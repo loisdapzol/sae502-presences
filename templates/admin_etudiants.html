@@ -4,8 +4,9 @@
 <h1>Étudiants</h1>
 <section class="carte">
   <h2>Ajouter un étudiant</h2>
-  <p class="aide">Enregistre d'abord son empreinte sur le Pi (<code>python enroll.py</code>) et note la position affichée.</p>
-  <form method="post" class="grille">
+  <p class="aide">Clique sur <strong>Empreinte</strong> puis fais poser le doigt de l'étudiant deux fois sur le lecteur :
+    la position se remplit toute seule.</p>
+  <form method="post" class="grille" id="form-ajout" data-api="{{ url_for('api_empreinte_creer') }}">
     <input type="hidden" name="csrf" value="{{ csrf_token() }}">
     <label>Nom <input name="nom" required></label>
     <label>Prénom <input name="prenom" required></label>
@@ -13,8 +14,10 @@
       <select name="groupe"><option value="">—</option>{% for g in groupes %}<option value="{{ g }}">{{ g }}</option>{% endfor %}</select>
     </label>
     <label>Position empreinte <input name="empreinte_id" type="number" min="0" required></label>
+    <button type="button" id="btn-empreinte" class="secondaire">Empreinte</button>
     <button type="submit">Ajouter</button>
   </form>
+  <p id="msg-empreinte" class="empreinte-msg" hidden></p>
 </section>
 <section class="carte">
   <h2>Liste et comptes</h2>
@@ -35,7 +38,12 @@
             <button type="submit">OK</button>
           </form>
         </td>
-        <td class="num">{{ e.empreinte_id }}</td>
+        <td class="num">
+          {{ e.empreinte_id }}
+          <button type="button" class="secondaire petit btn-refaire" data-eid="{{ e.id }}"
+                  title="Réenregistrer l'empreinte de {{ e.prenom }} {{ e.nom }}">Refaire</button>
+          <p id="msg-{{ e.id }}" class="empreinte-msg" hidden></p>
+        </td>
         <td>
           <form method="post" action="{{ url_for('admin_compte', eid=e.id) }}" class="ligne">
             <input type="hidden" name="csrf" value="{{ csrf_token() }}">
@@ -57,4 +65,5 @@
     </tbody>
   </table></div>
 </section>
+<script src="{{ url_for('static', filename='empreinte.js') }}"></script>
 {% endblock %}

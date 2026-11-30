@@ -2,6 +2,9 @@
 
 Il ne lit le capteur que pendant un appel ouvert par un enseignant depuis le site,
 et enregistre chaque doigt reconnu comme pointage du cours de cet appel.
+Il traite aussi les demandes envoyées par le site (table lecteur_demande) :
+- « enrolement » : l'admin enregistre l'empreinte d'un étudiant depuis la page Étudiants ;
+- « connexion » : un étudiant se connecte au site avec son empreinte.
 """
 import os
 import sqlite3
@@ -15,6 +18,7 @@ VITESSE = int(os.environ.get("LECTEUR_VITESSE", "57600"))
 SEUIL_RETARD = timedelta(minutes=10)    # après le début du cours (ou de l'appel s'il a été lancé en retard)
 FERMETURE_AUTO = timedelta(minutes=15)  # l'appel se ferme seul 15 min après la fin du cours
 PAUSE_APRES_DOIGT = 1.5                 # secondes, le temps de retirer le doigt
+ATTENTE_DOIGT = 30                      # secondes pour poser (ou retirer) le doigt lors d'une demande
 
 
 def journal(*morceaux):
@@ -40,6 +44,7 @@ def attendre_base():
         try:
             db.execute("SELECT 1 FROM appel LIMIT 1")
             db.execute("SELECT 1 FROM lecteur_etat LIMIT 1")
+            db.execute("SELECT 1 FROM lecteur_demande LIMIT 1")
             return
         except sqlite3.OperationalError:
             journal("Base pas encore prête, nouvel essai dans 3 s")
@@ -131,6 +136,143 @@ def traiter_doigt(capteur, a):
     evenement(sid, e["id"], statut, f"{nom} : {'présent' if statut == 'present' else 'en retard'}")
 
 
+# ---------------------------------------------------------------- demandes envoyées par le site
+class DemandeArretee(Exception):
+    """La demande a été annulée depuis le site ou le temps est écoulé."""
+
+
+def prendre_demande():
+    d = db.execute("SELECT * FROM lecteur_demande WHERE statut = 'attente' ORDER BY id LIMIT 1").fetchone()
+    if d is None:
+        return None
+    pris = db.execute("UPDATE lecteur_demande SET statut = 'en_cours' WHERE id = ? AND statut = 'attente'",
+                      (d["id"],)).rowcount
+    db.commit()
+    return d if pris else None
+
+
+def etape(d, message):
+    db.execute("UPDATE lecteur_demande SET etape = ? WHERE id = ?", (message, d["id"]))
+    db.commit()
+    etat(True, message, forcer=True)
+
+
+def terminer(d, statut, message, **champs):
+    cols = "".join(f", {c} = ?" for c in champs)
+    db.execute(f"UPDATE lecteur_demande SET statut = ?, etape = ?, termine_le = ?{cols} "
+               f"WHERE id = ? AND statut = 'en_cours'",
+               (statut, message, maintenant().isoformat(), *champs.values(), d["id"]))
+    db.commit()
+    journal(f"Demande {d['id']} ({d['type']}) : {message}")
+
+
+def verifier_toujours_active(d, limite):
+    r = db.execute("SELECT statut FROM lecteur_demande WHERE id = ?", (d["id"],)).fetchone()
+    if r is None or r["statut"] != "en_cours":
+        raise DemandeArretee()
+    if time.monotonic() > limite:
+        terminer(d, "expire", "Temps écoulé : aucun doigt détecté.")
+        raise DemandeArretee()
+
+
+def attendre_doigt(capteur, d):
+    limite = time.monotonic() + ATTENTE_DOIGT
+    while not capteur.readImage():
+        verifier_toujours_active(d, limite)
+        time.sleep(0.1)
+
+
+def attendre_retrait(capteur, d):
+    limite = time.monotonic() + ATTENTE_DOIGT
+    while capteur.readImage():
+        verifier_toujours_active(d, limite)
+        time.sleep(0.1)
+
+
+def position_libre(capteur):
+    """Première position vide dans le capteur ET pas déjà attribuée dans la base."""
+    prises = {r[0] for r in db.execute("SELECT empreinte_id FROM etudiant")}
+    capacite = capteur.getStorageCapacity()
+    for page in range((capacite + 255) // 256):
+        for i, occupee in enumerate(capteur.getTemplateIndex(page)):
+            pos = page * 256 + i
+            if pos < capacite and not occupee and pos not in prises:
+                return pos
+    raise RuntimeError("capteur plein")
+
+
+def associer(capteur, d, position):
+    """Pour un étudiant déjà inscrit : remplace son ancienne empreinte par la nouvelle."""
+    if d["etudiant_id"] is None:
+        return
+    e = db.execute("SELECT * FROM etudiant WHERE id = ?", (d["etudiant_id"],)).fetchone()
+    if e is None:
+        return
+    ancienne = e["empreinte_id"]
+    db.execute("UPDATE etudiant SET empreinte_id = ? WHERE id = ?", (position, e["id"]))
+    db.commit()
+    if ancienne is not None and ancienne != position:
+        try:
+            capteur.deleteTemplate(ancienne)
+        except Exception as err:
+            journal(f"Ancienne empreinte n° {ancienne} non effacée du capteur :", repr(err))
+
+
+def enrolement(capteur, d):
+    etape(d, "Pose le doigt sur le lecteur")
+    attendre_doigt(capteur, d)
+    capteur.convertImage(0x01)
+    deja, _score = capteur.searchTemplate()
+    if deja >= 0:
+        e = db.execute("SELECT * FROM etudiant WHERE empreinte_id = ?", (deja,)).fetchone()
+        if e is not None and e["id"] != d["etudiant_id"]:
+            terminer(d, "echec", f"Ce doigt est déjà enregistré pour {e['prenom']} {e['nom']} (position {deja}).")
+            return
+        associer(capteur, d, deja)   # empreinte déjà dans le capteur mais libre : on la réutilise
+        terminer(d, "ok", f"Empreinte déjà présente dans le capteur : position {deja} réutilisée.", position=deja)
+        return
+    etape(d, "Retire le doigt…")
+    attendre_retrait(capteur, d)
+    etape(d, "Repose le même doigt")
+    attendre_doigt(capteur, d)
+    capteur.convertImage(0x02)
+    if capteur.compareCharacteristics() == 0:
+        terminer(d, "echec", "Les deux lectures ne correspondent pas : recommence avec le même doigt.")
+        return
+    capteur.createTemplate()
+    position = position_libre(capteur)
+    capteur.storeTemplate(position, 0x01)
+    associer(capteur, d, position)
+    terminer(d, "ok", f"Empreinte enregistrée (position {position}).", position=position)
+
+
+def connexion_empreinte(capteur, d):
+    etape(d, "Pose ton doigt sur le lecteur")
+    attendre_doigt(capteur, d)
+    capteur.convertImage(0x01)
+    position, _score = capteur.searchTemplate()
+    e = db.execute("SELECT * FROM etudiant WHERE empreinte_id = ?", (position,)).fetchone() \
+        if position >= 0 else None
+    if e is None:
+        terminer(d, "echec", "Empreinte inconnue : réessaie ou connecte-toi avec ton mot de passe.")
+        return
+    terminer(d, "ok", "Empreinte reconnue.", resultat_etudiant_id=e["id"])
+
+
+def traiter_demande(capteur, d):
+    try:
+        if d["type"] == "enrolement":
+            enrolement(capteur, d)
+        else:
+            connexion_empreinte(capteur, d)
+    except DemandeArretee:
+        journal(f"Demande {d['id']} arrêtée (annulée ou temps écoulé)")
+    except Exception:
+        terminer(d, "echec", "Erreur du lecteur, réessaie.")
+        raise
+    time.sleep(PAUSE_APRES_DOIGT)
+
+
 def main():
     attendre_base()
     journal(f"Service lecteur démarré (capteur {PORT}, base {DB_PATH})")
@@ -147,6 +289,10 @@ def main():
                          forcer=True)
                     time.sleep(5)
                     continue
+            d = prendre_demande()
+            if d is not None:
+                traiter_demande(capteur, d)
+                continue
             a = appel_en_cours()
             if a is None:
                 etat(True, "Lecteur prêt, en attente d'un appel")

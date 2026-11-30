@@ -15,10 +15,13 @@ Un étudiant qui n'est pas dans un groupe du cours est refusé ; un doigt posé 
 
 ## Rôles
 
-- **Administration** : calendrier (glisser-déposer), import ADE (.ics), groupes TP/TD, étudiants,
+- **Administration** : calendrier (glisser-déposer), import ADE (.ics), groupes TP/TD, étudiants
+  (empreinte enregistrée depuis le site avec le bouton **Empreinte**, ou **Refaire** dans la liste),
   comptes enseignants, corrections de présence avec motif, export CSV, journal.
 - **Enseignant** : lancer et suivre l'appel des cours du jour.
 - **Étudiant** : son emploi du temps (uniquement ses cours) et son historique de présences.
+  Il peut se connecter avec son mot de passe ou avec son empreinte (bouton sur la page de connexion,
+  réservé aux étudiants ; indisponible pendant un appel, le lecteur servant alors au pointage).
 
 ## Installation sur le Pi (une seule fois)
 
