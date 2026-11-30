@@ -40,7 +40,7 @@
     {% for l in lignes %}{% set s = l.s %}
       <tr>
         <td>{{ s.debut|heure }}–{{ s.fin|heure }}</td>
-        <td>{{ s.intitule or 'Cours' }}</td><td>{{ s.salle }}</td><td>{{ s.groupe or 'Tous' }}</td>
+        <td>{{ s.intitule or 'Cours' }}{% if est_autonomie(s) %} <span class="badge info">Autonomie</span>{% endif %}</td><td>{{ s.salle }}</td><td>{{ s.groupe or 'Tous' }}</td>
         <td>{{ s.enseignant or '—' }}</td>
         <td class="num">{{ l.n.present + l.n.retard }}</td>
         <td>

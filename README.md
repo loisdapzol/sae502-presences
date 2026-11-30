@@ -13,6 +13,10 @@ démarrent tout seuls au boot. Tout se pilote depuis le navigateur.
    et la page de l'enseignant se met à jour en direct. Si plusieurs cours ont lieu en même temps,
    chaque étudiant est pointé pour le sien (d'après son groupe).
 3. L'appel se ferme seul 15 min après la fin du cours (ou plus tôt avec **Terminer l'appel**).
+4. **Cours en autonomie** (sans enseignant dans l'emploi du temps, ou « autonomie » dans l'intitulé) :
+   des contrôles de présence sont tirés au hasard pendant le cours (1 par heure, 5 min chacun, jamais
+   dans les 15 premières ni les 10 dernières minutes). Pendant un contrôle, les étudiants reposent
+   leur doigt ; la page de l'appel et l'export CSV indiquent les contrôles validés ou manqués.
 
 Un étudiant qui n'est pas dans un groupe du cours est refusé ; un doigt posé hors appel est ignoré.
 

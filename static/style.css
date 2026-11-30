@@ -158,3 +158,4 @@ button.petit { padding: 2px 8px; font-size: .8rem; margin-left: 6px; }
 td .empreinte-msg { margin-top: 4px; padding: 4px 8px; font-size: .8rem; text-align: left; }
 .separateur { display: flex; align-items: center; gap: 10px; margin: 16px 0 8px; color: var(--doux); font-size: .85rem; }
 .separateur::before, .separateur::after { content: ""; flex: 1; border-top: 1px solid var(--bord); }
+.fil li.fil-controle { border-left-color: var(--info); }

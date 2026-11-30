@@ -5,7 +5,8 @@
 <div class="appel-tete">
   <div>
     <h1>{{ s.intitule or 'Cours' }}</h1>
-    <p class="aide">{{ s.debut|date }} · {{ s.debut|heure }}–{{ s.fin|heure }} · {{ s.salle }} · groupes {{ s.groupe or 'tous' }}</p>
+    <p class="aide">{{ s.debut|date }} · {{ s.debut|heure }}–{{ s.fin|heure }} · {{ s.salle }} · groupes {{ s.groupe or 'tous' }}
+      {% if est_autonomie(s) %}· <span class="badge info">Autonomie : contrôles aléatoires</span>{% endif %}</p>
   </div>
   <form method="post" action="{{ url_for('appel_fermer', sid=s.id) }}" id="form-fermer">
     <input type="hidden" name="csrf" value="{{ csrf_token() }}">
@@ -26,7 +27,7 @@
     <section class="carte">
       <h2>Étudiants attendus</h2>
       <div class="defile"><table>
-        <thead><tr><th>Étudiant</th><th>Groupe</th><th>Statut</th><th>Heure</th></tr></thead>
+        <thead><tr><th>Étudiant</th><th>Groupe</th><th>Statut</th><th>Heure</th><th>Contrôles</th></tr></thead>
         <tbody id="liste"></tbody>
       </table></div>
     </section>

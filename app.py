@@ -132,6 +132,18 @@ CREATE TABLE IF NOT EXISTS lecteur_demande (
   resultat_etudiant_id INTEGER,   -- (ancienne version, plus utilisé)
   termine_le TEXT
 );
+CREATE TABLE IF NOT EXISTS controle (       -- contrôles aléatoires des cours en autonomie
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  seance_id INTEGER NOT NULL REFERENCES seance(id),
+  debut TEXT NOT NULL,
+  fin TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS controle_pointage (
+  controle_id INTEGER NOT NULL REFERENCES controle(id),
+  etudiant_id INTEGER NOT NULL REFERENCES etudiant(id),
+  horodatage TEXT NOT NULL,
+  PRIMARY KEY (controle_id, etudiant_id)
+);
 CREATE TABLE IF NOT EXISTS lecteur_evenement (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   horodatage TEXT NOT NULL,
@@ -338,10 +350,31 @@ def statut_etudiant(s, p, now):
     return "absent"
 
 
+def est_autonomie(s):
+    """Cours en autonomie : pas d'enseignant dans l'emploi du temps, ou « autonomie » dans l'intitulé."""
+    return "autonom" in (s["intitule"] or "").lower() or not (s["enseignant"] or "").strip()
+
+
+def controles_passes(sid):
+    """Contrôles aléatoires déjà commencés (les futurs restent secrets)."""
+    return db().execute("SELECT * FROM controle WHERE seance_id = ? AND debut <= ? ORDER BY debut",
+                        (sid, maintenant().isoformat())).fetchall()
+
+
+def controle_en_cours(sid):
+    now = maintenant().isoformat()
+    return db().execute("SELECT * FROM controle WHERE seance_id = ? AND debut <= ? AND fin > ?",
+                        (sid, now, now)).fetchone()
+
+
 def bilan_seance(s):
     """Une ligne par étudiant attendu (ou ayant pointé) avec son statut."""
     pointages = {p["etudiant_id"]: p for p in
                  db().execute("SELECT * FROM pointage WHERE seance_id = ?", (s["id"],))}
+    nb_controles = len(controles_passes(s["id"]))
+    valides = {r[0]: r[1] for r in db().execute(
+        "SELECT cp.etudiant_id, COUNT(*) FROM controle_pointage cp JOIN controle c ON c.id = cp.controle_id "
+        "WHERE c.seance_id = ? GROUP BY cp.etudiant_id", (s["id"],))}
     etudiants = [e for e in db().execute("SELECT * FROM etudiant ORDER BY nom, prenom")
                  if e["id"] in pointages or concerne(s, e["groupe"])]
     now = maintenant()
@@ -357,6 +390,8 @@ def bilan_seance(s):
             "heure": fmt_heure(p["horodatage"]) if p and p["statut"] in ("present", "retard") else "",
             "motif": (p["motif"] or "") if p else "",
             "corrige_par": (p["corrige_par"] or "") if p else "",
+            "controles": f"{valides.get(e['id'], 0)}/{nb_controles}" if nb_controles else "",
+            "controles_manques": nb_controles - valides.get(e["id"], 0) if nb_controles else 0,
         })
     return lignes
 
@@ -606,12 +641,13 @@ def admin_export(sid):
     s = seance_ou_404(sid)
     sortie = io.StringIO()
     w = csv.writer(sortie, delimiter=";")
-    w.writerow(["Date", "Début", "Fin", "Cours", "Salle", "Groupe", "Nom", "Prénom", "Statut", "Heure", "Motif"])
+    w.writerow(["Date", "Début", "Fin", "Cours", "Salle", "Groupe", "Nom", "Prénom", "Statut", "Heure", "Motif",
+                "Contrôles validés"])
     for l in bilan_seance(s):
         e = l["etudiant"]
         w.writerow([cellule_csv(x) for x in (
             fmt_date(s["debut"]), fmt_heure(s["debut"]), fmt_heure(s["fin"]), s["intitule"], s["salle"],
-            e["groupe"], e["nom"], e["prenom"], LIBELLES[l["statut"]][0], l["heure"], l["motif"])])
+            e["groupe"], e["nom"], e["prenom"], LIBELLES[l["statut"]][0], l["heure"], l["motif"], l["controles"])])
     journaliser("export_csv", f"séance {sid}")
     db().commit()
     return Response("﻿" + sortie.getvalue(), mimetype="text/csv",
@@ -1167,7 +1203,10 @@ def appel_etat(sid):
         compteurs=compter(lignes),
         lignes=[{"nom": l["etudiant"]["nom"], "prenom": l["etudiant"]["prenom"],
                  "groupe": l["etudiant"]["groupe"], "statut": l["statut"],
-                 "libelle": LIBELLES[l["statut"]][0], "heure": l["heure"]} for l in lignes],
+                 "libelle": LIBELLES[l["statut"]][0], "heure": l["heure"],
+                 "controles": l["controles"], "controles_manques": l["controles_manques"]} for l in lignes],
+        autonomie=est_autonomie(s),
+        controle=({"fin": fmt_heure(c["fin"])} if (c := controle_en_cours(sid)) else None),
         evenements=[{"heure": e["horodatage"][11:19], "type": e["type"], "message": e["message"]}
                     for e in evenements],
     )
@@ -1340,6 +1379,25 @@ def admin_journal():
 
 
 # ---------------------------------------------------------------- espace étudiant
+def controle_pour_etudiant():
+    """Contrôle aléatoire en cours pour l'étudiant connecté et pas encore validé (sinon None)."""
+    if session.get("role") != "etudiant":
+        return None
+    e = db().execute("SELECT * FROM etudiant WHERE id = ?", (session.get("etudiant_id"),)).fetchone()
+    if e is None:
+        return None
+    now = maintenant().isoformat()
+    for c in db().execute("SELECT c.*, s.intitule, s.groupe FROM controle c JOIN seance s ON s.id = c.seance_id "
+                          "WHERE c.debut <= ? AND c.fin > ?", (now, now)).fetchall():
+        if concerne(c, e["groupe"]) and not db().execute(
+                "SELECT 1 FROM controle_pointage WHERE controle_id = ? AND etudiant_id = ?", (c["id"], e["id"])).fetchone():
+            return {"fin": fmt_heure(c["fin"]), "intitule": c["intitule"] or "ton cours"}
+    return None
+
+
+app.jinja_env.globals.update(controle_pour_etudiant=controle_pour_etudiant, est_autonomie=est_autonomie)
+
+
 def etudiant_connecte():
     e = db().execute("SELECT * FROM etudiant WHERE id = ?", (session.get("etudiant_id"),)).fetchone()
     if e is None:

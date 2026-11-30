@@ -6,11 +6,15 @@
   « présent » ou « en retard » selon le seuil choisi par l'enseignant (page Appel du site).
 - Traite les demandes envoyées par le site (table lecteur_demande) :
   « enrolement » : enregistrer l'empreinte d'un étudiant, d'un enseignant ou d'un admin ;
-  « connexion »  : se connecter au site avec son empreinte. Pendant un appel, la personne doit
+  « connexion »  : se connecter au site avec son empreinte.
+- Cours en autonomie (sans enseignant, ou « autonomie » dans l'intitulé) : des contrôles de présence
+  sont tirés au hasard pendant le cours (1 par heure, 5 min chacun) ; les étudiants doivent reposer
+  leur doigt pendant le contrôle. Pendant un appel, la personne doit
                    d'abord écrire son identifiant : le doigt ne connecte que si c'est le sien,
                    et il compte quand même pour le pointage.
 """
 import os
+import random
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -24,6 +28,10 @@ AVANCE_APPEL = timedelta(minutes=10)    # l'appel s'ouvre tout seul 10 min avant
 FERMETURE_AUTO = timedelta(minutes=15)  # et se ferme 15 min après la fin
 PAUSE_APRES_DOIGT = 1.5                 # secondes, le temps de retirer le doigt
 ATTENTE_DOIGT = 30                      # secondes pour poser (ou retirer) le doigt lors d'une demande
+DUREE_CONTROLE = timedelta(minutes=5)   # cours en autonomie : durée d'un contrôle aléatoire
+MARGE_DEBUT_CONTROLE = timedelta(minutes=15)  # pas de contrôle dans les 15 premières minutes
+MARGE_FIN_CONTROLE = timedelta(minutes=10)    # ni dans les 10 dernières
+HASARD = random.SystemRandom()          # horaires imprévisibles
 
 
 def journal(*morceaux):
@@ -51,6 +59,7 @@ def attendre_base():
             db.execute("SELECT 1 FROM lecteur_etat LIMIT 1")
             db.execute("SELECT identifiant, utilisateur_id, resultat_utilisateur_id FROM lecteur_demande LIMIT 1")
             db.execute("SELECT empreinte_id, seuil_retard, enseignant_ade FROM utilisateur LIMIT 1")
+            db.execute("SELECT 1 FROM controle_pointage LIMIT 1")
             return
         except sqlite3.OperationalError:
             journal("Base pas encore prête, nouvel essai dans 3 s")
@@ -116,6 +125,39 @@ def gerer_appels():
     db.commit()
     if ouverts:
         journal(f"{ouverts} appel(s) ouvert(s) automatiquement")
+    planifier_controles()
+
+
+def est_autonomie(intitule, enseignant):
+    return "autonom" in (intitule or "").lower() or not (enseignant or "").strip()
+
+
+def planifier_controles():
+    """Cours en autonomie dont l'appel est ouvert : tire au hasard les horaires des contrôles
+    (1 par heure de cours, chacun dans sa tranche, jamais au tout début ni à la toute fin)."""
+    for s in db.execute("SELECT s.* FROM appel a JOIN seance s ON s.id = a.seance_id WHERE a.actif = 1 "
+                        "AND NOT EXISTS (SELECT 1 FROM controle c WHERE c.seance_id = s.id)").fetchall():
+        if not est_autonomie(s["intitule"], s["enseignant"]):
+            continue
+        debut, fin = datetime.fromisoformat(s["debut"]), datetime.fromisoformat(s["fin"])
+        zone_debut, zone_fin = debut + MARGE_DEBUT_CONTROLE, fin - MARGE_FIN_CONTROLE
+        if zone_fin - zone_debut < DUREE_CONTROLE:
+            continue   # cours trop court
+        n = max(1, round((fin - debut) / timedelta(hours=1)))
+        n = min(n, int((zone_fin - zone_debut) / DUREE_CONTROLE))
+        tranche = (zone_fin - zone_debut) / n
+        for i in range(n):
+            marge = max(0, (tranche - DUREE_CONTROLE).total_seconds())
+            t = (zone_debut + tranche * i + timedelta(seconds=HASARD.uniform(0, marge))).replace(second=0)
+            db.execute("INSERT INTO controle (seance_id, debut, fin) VALUES (?, ?, ?)",
+                       (s["id"], t.isoformat(), (t + DUREE_CONTROLE).isoformat()))
+        db.commit()
+        journal(f"{n} contrôle(s) aléatoire(s) prévu(s) pour « {s['intitule'] or 'cours'} » (autonomie)")
+
+
+def controle_actif(seance_id, now):
+    return db.execute("SELECT * FROM controle WHERE seance_id = ? AND debut <= ? AND fin > ?",
+                      (seance_id, now.isoformat(), now.isoformat())).fetchone()
 
 
 def appels_en_cours():
@@ -181,10 +223,18 @@ def pointer(appels, position):
         return
     a = les_miens[0]
     sid = a["seance_id"]
-    if db.execute("SELECT 1 FROM pointage WHERE etudiant_id = ? AND seance_id = ?", (e["id"], sid)).fetchone():
-        evenement(sid, e["id"], "deja", f"{nom} : déjà pointé")
-        return
     now = maintenant()
+    c = controle_actif(sid, now)
+    if db.execute("SELECT 1 FROM pointage WHERE etudiant_id = ? AND seance_id = ?", (e["id"], sid)).fetchone():
+        if c is None:
+            evenement(sid, e["id"], "deja", f"{nom} : déjà pointé")
+        elif db.execute("INSERT OR IGNORE INTO controle_pointage (controle_id, etudiant_id, horodatage) "
+                        "VALUES (?, ?, ?)", (c["id"], e["id"], now.isoformat())).rowcount:
+            db.commit()
+            evenement(sid, e["id"], "controle", f"{nom} : contrôle validé ({now.strftime('%H:%M')})")
+        else:
+            evenement(sid, e["id"], "deja", f"{nom} : contrôle déjà validé")
+        return
     # Appel automatique : on compte depuis le début du cours. Appel lancé à la main après le début :
     # on compte depuis l'heure où l'enseignant l'a lancé.
     reference = datetime.fromisoformat(a["debut"])
@@ -193,6 +243,9 @@ def pointer(appels, position):
     statut = "present" if now <= reference + seuil_retard(a) else "retard"
     db.execute("INSERT INTO pointage (etudiant_id, seance_id, salle, horodatage, statut) VALUES (?, ?, ?, ?, ?)",
                (e["id"], sid, a["salle"], now.isoformat(), statut))
+    if c is not None:   # arrivé pendant un contrôle : il compte aussi
+        db.execute("INSERT OR IGNORE INTO controle_pointage (controle_id, etudiant_id, horodatage) VALUES (?, ?, ?)",
+                   (c["id"], e["id"], now.isoformat()))
     db.commit()
     evenement(sid, e["id"], statut,
               f"{nom} : {'présent' if statut == 'present' else 'en retard'} ({now.strftime('%H:%M')})")
@@ -418,7 +471,9 @@ def main():
                 continue
             expirer_connexions()
             noms = ", ".join(f"{a['intitule'] or 'cours'} ({a['salle']})" for a in appels)
-            etat(True, f"Appel en cours : {noms}")
+            now = maintenant()
+            en_controle = [a for a in appels if controle_actif(a["seance_id"], now)]
+            etat(True, ("Contrôle de présence en cours : " if en_controle else "Appel en cours : ") + noms)
             if capteur.readImage():
                 capteur.convertImage(0x01)
                 position, _score = capteur.searchTemplate()

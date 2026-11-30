@@ -22,6 +22,9 @@
     } else if (!e.lecteur.connecte) {
       ban.className = 'appel-banniere alerte';
       ban.textContent = 'Appel ouvert, mais le lecteur ne répond pas.';
+    } else if (e.controle) {
+      ban.className = 'appel-banniere alerte';
+      ban.textContent = `Contrôle de présence : reposez votre doigt sur le lecteur avant ${e.controle.fin}`;
     } else {
       ban.className = 'appel-banniere actif';
       ban.textContent = 'Posez votre doigt sur le lecteur';
@@ -40,15 +43,17 @@
     const tbody = $('liste');
     tbody.replaceChildren(...e.lignes.map(l => {
       const tr = document.createElement('tr');
-      const cells = [`${l.nom} ${l.prenom}`, l.groupe || '—', null, l.heure];
+      const cells = [`${l.nom} ${l.prenom}`, l.groupe || '—', null, l.heure, l.controles || '—'];
       cells.forEach((v, i) => {
         const td = document.createElement('td');
-        if (i === 2) td.append(badge(l.statut, l.libelle)); else td.textContent = v;
+        if (i === 2) td.append(badge(l.statut, l.libelle));
+        else if (i === 4 && l.controles_manques > 0) td.append(badge('retard', `${v} (${l.controles_manques} manqué${l.controles_manques > 1 ? 's' : ''})`));
+        else td.textContent = v;
         tr.append(td);
       });
       return tr;
     }));
-    if (!e.lignes.length) tbody.innerHTML = '<tr><td colspan="4" class="aide">Aucun étudiant attendu pour ce cours.</td></tr>';
+    if (!e.lignes.length) tbody.innerHTML = '<tr><td colspan="5" class="aide">Aucun étudiant attendu pour ce cours.</td></tr>';
 
     const cle = JSON.stringify(e.evenements);
     if (cle !== derniers) {
