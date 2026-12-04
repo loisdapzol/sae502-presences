@@ -50,6 +50,9 @@ Après 5 échecs à la suite (lettre inconnue ou doigt refusé), la borne refuse
   (lien « Générer URL » d'ADE collé dans **Import**) ou import d'un fichier .ics, groupes TP/TD, étudiants
   (lettre donnée à l'ajout, bouton **Changer** ; empreinte enregistrée avec le bouton **Empreinte**),
   comptes enseignants, corrections de présence avec motif, export CSV, journal, état de la **Borne**.
+  Page **Absences** : absences, retards, justifiés et contrôles manqués d'un étudiant, d'un groupe
+  (sous-groupes compris) ou de toute la promo, sur un jour, une semaine, un mois ou entre deux dates,
+  avec le total par étudiant (heures d'absence) et l'export CSV du détail ou du total.
 - **Enseignant** : suivre l'appel des cours du jour, choisir sa politique de retard.
 - **Étudiant** : son emploi du temps (uniquement ses cours), son historique de présences et sa lettre.
 

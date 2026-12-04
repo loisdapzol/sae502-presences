@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block titre %}Absences{% endblock %}
+{% block contenu %}
+<h1>Absences</h1>
+<section class="carte">
+  <form method="get" class="grille" id="filtres">
+    <label>Qui
+      <select name="qui">
+        <option value="tous" {% if qui == 'tous' %}selected{% endif %}>Tous les étudiants</option>
+        <optgroup label="Groupe (sous-groupes compris)">
+          {% for g in groupes %}<option value="g:{{ g }}" {% if qui == 'g:' ~ g %}selected{% endif %}>{{ g }}</option>{% endfor %}
+        </optgroup>
+        <optgroup label="Étudiant">
+          {% for e in etudiants %}<option value="e:{{ e.id }}" {% if qui == 'e:' ~ e.id %}selected{% endif %}>{{ e.nom }} {{ e.prenom }}{% if e.groupe %} ({{ e.groupe }}){% endif %}</option>{% endfor %}
+        </optgroup>
+      </select>
+    </label>
+    <label>Période
+      <select name="periode" id="periode">
+        {% for k, v in periodes.items() %}<option value="{{ k }}" {% if periode == k %}selected{% endif %}>{{ v }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="si-ref">Jour, semaine ou mois du <input type="date" name="date" value="{{ ref.isoformat() }}"></label>
+    <label class="si-dates">Du <input type="date" name="du" value="{{ du.isoformat() }}"></label>
+    <label class="si-dates">Au <input type="date" name="au" value="{{ au.isoformat() }}"></label>
+    <label>Afficher
+      <select name="statuts">
+        {% for k, v in filtres.items() %}<option value="{{ k }}" {% if filtre == k %}selected{% endif %}>{{ v[0] }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="case"><input type="checkbox" name="controles" value="1" {% if avec_controles %}checked{% endif %}> Contrôles manqués (cours en autonomie)</label>
+    <button type="submit">Afficher</button>
+  </form>
+</section>
+
+<div class="barre-periode">
+  {% if precedent %}<a class="bouton secondaire" href="{{ url_for('admin_absences', date=precedent.isoformat(), **params) }}">← Précédent</a>{% endif %}
+  <h2>{{ libelle_qui }}, {{ libelle_periode }}</h2>
+  {% if suivant %}<a class="bouton secondaire" href="{{ url_for('admin_absences', date=suivant.isoformat(), **params) }}">Suivant →</a>{% endif %}
+</div>
+
+<div class="chiffres">
+  <div><b>{{ total.absent }}</b> absences ({{ duree(total.minutes) }})</div>
+  <div><b>{{ total.retard }}</b> retards</div>
+  <div><b>{{ total.justifie }}</b> justifiés</div>
+  {% if avec_controles %}<div><b>{{ total.controles }}</b> contrôles manqués</div>{% endif %}
+  <a class="bouton" href="{{ url_for('admin_absences', date=ref.isoformat(), export='detail', **params) }}">Exporter le détail (CSV)</a>
+  <a class="bouton secondaire" href="{{ url_for('admin_absences', date=ref.isoformat(), export='resume', **params) }}">Exporter le total par étudiant (CSV)</a>
+</div>
+
+<section class="carte">
+  <h2>Total par étudiant</h2>
+  <div class="defile"><table>
+    <thead><tr><th>Étudiant</th><th>Groupe</th><th>Cours</th><th>Présent</th><th>Retard</th><th>Absent</th><th>Justifié</th><th>Heures d'absence</th>{% if avec_controles %}<th>Contrôles manqués</th>{% endif %}</tr></thead>
+    <tbody>
+    {% for t in resume %}{% set e = t.etudiant %}
+      <tr>
+        <td><a href="{{ url_for('admin_absences', qui='e:' ~ e.id, date=ref.isoformat(), **(params | rejeter('qui'))) }}">{{ e.nom }} {{ e.prenom }}</a></td>
+        <td>{{ e.groupe or '—' }}</td><td>{{ t.cours }}</td><td>{{ t.present }}</td>
+        <td>{{ t.retard }}</td><td><b>{{ t.absent }}</b></td><td>{{ t.justifie }}</td><td>{{ duree(t.minutes) }}</td>
+        {% if avec_controles %}<td>{{ t.controles }}</td>{% endif %}
+      </tr>
+    {% else %}
+      <tr><td colspan="9" class="aide">Aucun cours passé sur cette période.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+
+<section class="carte">
+  <h2>Détail ({{ details|length }})</h2>
+  <div class="defile"><table>
+    <thead><tr><th>Date</th><th>Heure</th><th>Cours</th><th>Étudiant</th><th>Groupe</th><th>Statut</th><th>Pointage</th><th>Motif</th>{% if avec_controles %}<th>Contrôles</th>{% endif %}</tr></thead>
+    <tbody>
+    {% for l in details %}{% set s = l.s %}{% set e = l.etudiant %}
+      <tr>
+        <td>{{ s.debut|date }}</td><td>{{ s.debut|heure }}–{{ s.fin|heure }}</td>
+        <td><a href="{{ url_for('admin_seance', sid=s.id) }}">{{ s.intitule or 'Cours' }}</a></td>
+        <td>{{ e.nom }} {{ e.prenom }}</td><td>{{ e.groupe or '—' }}</td>
+        <td>{{ badge(l.statut) }}</td><td>{{ l.heure }}</td>
+        <td>{{ l.motif }}{% if l.corrige_par %} <span class="aide">({{ l.corrige_par }})</span>{% endif %}</td>
+        {% if avec_controles %}<td>{{ l.controles }}</td>{% endif %}
+      </tr>
+    {% else %}
+      <tr><td colspan="9" class="aide">Rien à signaler sur cette période.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  <p class="aide">Les corrections faites sur la page d'un cours (avec motif) sont prises en compte. Pour justifier une absence, ouvre le cours et corrige le statut.</p>
+</section>
+
+<script>
+  // N'affiche que les champs de date utiles à la période choisie.
+  const periode = document.getElementById('periode');
+  function champs() {
+    const dates = periode.value === 'dates';
+    document.querySelectorAll('.si-dates').forEach(x => x.hidden = !dates);
+    document.querySelectorAll('.si-ref').forEach(x => x.hidden = dates);
+  }
+  periode.addEventListener('change', champs);
+  champs();
+</script>
+{% endblock %}

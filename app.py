@@ -349,7 +349,8 @@ def fmt_heure(iso):
 
 
 app.jinja_env.globals.update(csrf_token=csrf_token, badge=badge, statuts=STATUTS, libelles=LIBELLES)
-app.jinja_env.filters.update(date=fmt_date, heure=fmt_heure)
+app.jinja_env.filters.update(date=fmt_date, heure=fmt_heure,
+                             rejeter=lambda d, *cles: {k: v for k, v in d.items() if k not in cles})
 
 
 def statut_etudiant(s, p, now):
@@ -664,6 +665,146 @@ def admin_export(sid):
     db().commit()
     return Response("﻿" + sortie.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": f"attachment; filename=seance_{sid}.csv"})
+
+
+# ---------------------------------------------------------------- administration : absences sur une période
+FILTRES_STATUTS = {
+    "absences": ("Absences", {"absent"}),
+    "absences_retards": ("Absences et retards", {"absent", "retard"}),
+    "non_presents": ("Absences, retards et justifiés", {"absent", "retard", "justifie"}),
+    "tous": ("Tous les statuts", {"present", "retard", "absent", "justifie", "non_pointe"}),
+}
+PERIODES = {"jour": "Jour", "semaine": "Semaine", "mois": "Mois", "dates": "Entre deux dates"}
+
+
+def lire_jour(valeur, defaut):
+    try:
+        return datetime.strptime(valeur or "", "%Y-%m-%d").date()
+    except ValueError:
+        return defaut
+
+
+def bornes_periode(periode, ref, du, au):
+    """[début, fin[ de la période, et la date de référence des périodes précédente et suivante."""
+    if periode == "jour":
+        debut, fin = ref, ref + timedelta(days=1)
+        return debut, fin, ref - timedelta(days=1), ref + timedelta(days=1)
+    if periode == "mois":
+        debut = ref.replace(day=1)
+        fin = (debut + timedelta(days=32)).replace(day=1)
+        return debut, fin, (debut - timedelta(days=1)).replace(day=1), fin
+    if periode == "dates":
+        du, au = min(du, au), max(du, au)
+        return du, au + timedelta(days=1), None, None
+    debut = ref - timedelta(days=ref.weekday())   # semaine : du lundi au dimanche
+    return debut, debut + timedelta(days=7), debut - timedelta(days=7), debut + timedelta(days=7)
+
+
+def bilan_absences(qui, debut, fin, statuts, avec_controles):
+    """Lignes (cours, étudiant, statut) de la période pour un étudiant, un groupe ou tout le monde,
+    avec les mêmes statuts que la page d'un cours (corrections et justificatifs compris)."""
+    choisi = None
+    if qui.startswith("e:") and qui[2:].isdigit():
+        choisi = int(qui[2:])
+    groupe = qui[2:] if qui.startswith("g:") else None
+    seances = db().execute("SELECT * FROM seance WHERE debut >= ? AND debut < ? AND debut <= ? ORDER BY debut",
+                           (datetime.combine(debut, datetime.min.time()).isoformat(),
+                            datetime.combine(fin, datetime.min.time()).isoformat(),
+                            maintenant().isoformat())).fetchall()
+    details, totaux = [], {}
+    for s in seances:
+        for l in bilan_seance(s):
+            e = l["etudiant"]
+            if choisi is not None and e["id"] != choisi:
+                continue
+            if groupe and groupe not in ancetres(e["groupe"]):
+                continue
+            t = totaux.setdefault(e["id"], {"etudiant": e, "cours": 0, "present": 0, "retard": 0, "absent": 0,
+                                            "justifie": 0, "non_pointe": 0, "controles": 0, "minutes": 0})
+            t["cours"] += 1
+            t[l["statut"]] = t.get(l["statut"], 0) + 1
+            t["controles"] += l["controles_manques"]
+            if l["statut"] == "absent":
+                t["minutes"] += int((datetime.fromisoformat(s["fin"]) - datetime.fromisoformat(s["debut"]))
+                                    .total_seconds() // 60)
+            if l["statut"] in statuts or (avec_controles and l["controles_manques"]):
+                details.append({"s": s, **l})
+    resume = sorted(totaux.values(), key=lambda t: (-t["absent"], -t["retard"], t["etudiant"]["nom"],
+                                                    t["etudiant"]["prenom"]))
+    return details, resume
+
+
+def duree(minutes):
+    return f"{minutes // 60} h {minutes % 60:02d}" if minutes else "0 h"
+
+
+@app.route("/admin/absences")
+@connexion_requise("admin")
+def admin_absences():
+    a = request.args
+    aujourdhui = maintenant().date()
+    periode = a.get("periode") if a.get("periode") in PERIODES else "semaine"
+    ref = lire_jour(a.get("date"), aujourdhui)
+    du, au = lire_jour(a.get("du"), aujourdhui - timedelta(days=30)), lire_jour(a.get("au"), aujourdhui)
+    if periode == "dates" and abs((au - du).days) > 400:
+        au = du + timedelta(days=400)   # limite : un peu plus d'une année universitaire
+    filtre = a.get("statuts") if a.get("statuts") in FILTRES_STATUTS else "absences"
+    avec_controles = a.get("controles") == "1"
+    etudiants = db().execute("SELECT id, nom, prenom, groupe FROM etudiant ORDER BY nom, prenom").fetchall()
+    groupes = liste_groupes()
+    qui = a.get("qui", "tous")
+    if not (qui == "tous" or (qui.startswith("g:") and qui[2:] in groupes)
+            or (qui.startswith("e:") and any(f"e:{e['id']}" == qui for e in etudiants))):
+        qui = "tous"
+    debut, fin, precedent, suivant = bornes_periode(periode, ref, du, au)
+    details, resume = bilan_absences(qui, debut, fin, FILTRES_STATUTS[filtre][1], avec_controles)
+
+    if qui.startswith("e:"):
+        e = next(e for e in etudiants if f"e:{e['id']}" == qui)
+        libelle_qui = f"{e['prenom']} {e['nom']}"
+    else:
+        libelle_qui = qui[2:] if qui.startswith("g:") else "Tous les étudiants"
+    libelle_periode = (f"le {debut:%d/%m/%Y}" if fin - debut == timedelta(days=1)
+                       else f"du {debut:%d/%m/%Y} au {fin - timedelta(days=1):%d/%m/%Y}")
+
+    export = a.get("export")
+    if export in ("detail", "resume"):
+        sortie = io.StringIO()
+        w = csv.writer(sortie, delimiter=";")
+        if export == "detail":
+            w.writerow(["Date", "Début", "Fin", "Cours", "Salle", "Nom", "Prénom", "Groupe", "Statut",
+                        "Heure de pointage", "Motif", "Corrigé par", "Contrôles validés"])
+            for l in details:
+                s, e = l["s"], l["etudiant"]
+                w.writerow([cellule_csv(x) for x in (
+                    fmt_date(s["debut"]), fmt_heure(s["debut"]), fmt_heure(s["fin"]), s["intitule"], s["salle"],
+                    e["nom"], e["prenom"], e["groupe"], LIBELLES[l["statut"]][0], l["heure"], l["motif"],
+                    l["corrige_par"], l["controles"])])
+        else:
+            w.writerow(["Nom", "Prénom", "Groupe", "Cours", "Présent", "Retard", "Absent", "Justifié",
+                        "Heures d'absence", "Contrôles manqués"])
+            for t in resume:
+                e = t["etudiant"]
+                w.writerow([cellule_csv(x) for x in (
+                    e["nom"], e["prenom"], e["groupe"], t["cours"], t["present"], t["retard"], t["absent"],
+                    t["justifie"], duree(t["minutes"]), t["controles"])])
+        nom = re.sub(r"[^A-Za-z0-9]+", "_", sans_accents(libelle_qui)).strip("_") or "tous"
+        fichier = f"absences_{nom}_{debut:%Y-%m-%d}_{fin - timedelta(days=1):%Y-%m-%d}"
+        if export == "resume":
+            fichier += "_total"
+        journaliser("export_absences", f"{libelle_qui}, {libelle_periode}, {FILTRES_STATUTS[filtre][0].lower()}"
+                                       + (" (total par étudiant)" if export == "resume" else ""))
+        db().commit()
+        return Response("\ufeff" + sortie.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": f"attachment; filename={fichier}.csv"})
+
+    total = {k: sum(t[k] for t in resume) for k in ("absent", "retard", "justifie", "controles", "minutes")}
+    params = {k: v for k, v in a.items() if k not in ("export", "date")}
+    return render_template("admin_absences.html", details=details, resume=resume, total=total,
+                           etudiants=etudiants, groupes=groupes, qui=qui, periode=periode, ref=ref, du=du, au=au,
+                           filtre=filtre, avec_controles=avec_controles, periodes=PERIODES,
+                           filtres=FILTRES_STATUTS, libelle_qui=libelle_qui, libelle_periode=libelle_periode,
+                           precedent=precedent, suivant=suivant, params=params, duree=duree)
 
 
 # ---------------------------------------------------------------- administration : étudiants et groupes
