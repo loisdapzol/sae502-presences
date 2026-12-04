@@ -44,8 +44,9 @@
   <div><b>{{ total.retard }}</b> retards</div>
   <div><b>{{ total.justifie }}</b> justifiés</div>
   {% if avec_controles %}<div><b>{{ total.controles }}</b> contrôles manqués</div>{% endif %}
-  <a class="bouton" href="{{ url_for('admin_absences', date=ref.isoformat(), export='detail', **params) }}">Exporter le détail (CSV)</a>
-  <a class="bouton secondaire" href="{{ url_for('admin_absences', date=ref.isoformat(), export='resume', **params) }}">Exporter le total par étudiant (CSV)</a>
+  {# boutons du formulaire : l'export suit toujours les filtres choisis, même sans cliquer sur Afficher #}
+  <button type="submit" form="filtres" name="export" value="detail">Exporter le détail (CSV)</button>
+  <button type="submit" form="filtres" name="export" value="resume" class="secondaire">Exporter le total par étudiant (CSV)</button>
 </div>
 
 <section class="carte">
@@ -99,5 +100,11 @@
   }
   periode.addEventListener('change', champs);
   champs();
+  // La page suit les filtres dès qu'on en change un (pas besoin de cliquer sur Afficher).
+  const formulaire = document.getElementById('filtres');
+  formulaire.querySelectorAll('select, input[name=date], input[type=checkbox]').forEach(champ => champ.addEventListener('change', () => {
+    if (champ.name === 'periode' && champ.value === 'dates') return;   // laisser choisir les deux dates, puis Afficher
+    formulaire.requestSubmit();
+  }));
 </script>
 {% endblock %}
