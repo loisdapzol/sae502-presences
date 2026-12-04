@@ -163,3 +163,4 @@ td .empreinte-msg { margin-top: 4px; padding: 4px 8px; font-size: .8rem; text-al
 /* Lettre de la borne (a, b, c…) */
 .lettre { display: inline-block; min-width: 1.6em; text-align: center; font-size: 1.1em; padding: 1px 6px;
           border-radius: 6px; background: #e3edf3; color: #0b6e8a; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }

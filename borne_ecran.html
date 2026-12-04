@@ -40,6 +40,27 @@
   body:not(.mode-saisie) #saisie { display: none; }
   body:not(.mode-saisie) #message { display: block; }
   footer { text-align: center; padding: 10px; color: var(--doux); font-size: 15px; }
+  button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+  /* Petit écran tactile 3.5" (480×320) */
+  @media (max-width: 520px), (max-height: 360px) {
+    header { padding: 3px 10px; }
+    header b { font-size: 15px; }
+    #heure { font-size: 17px; }
+    #info { padding: 2px 10px; font-size: 13px; gap: 6px; white-space: nowrap; overflow: hidden; }
+    #info-texte { overflow: hidden; text-overflow: ellipsis; }
+    .pastille { width: 10px; height: 10px; }
+    main { padding: 4px 6px 6px; }
+    .carte { padding: 6px 8px 8px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.08); }
+    h1 { font-size: 19px; margin: 0 0 2px; }
+    .etapes { font-size: 12px; gap: 6px; margin: 0 0 6px; }
+    #clavier { grid-template-columns: repeat(9, 1fr); gap: 5px; }
+    #clavier button { font-size: 22px; padding: 0; height: 56px; border-radius: 8px; }
+    #message h1 { font-size: 26px; }
+    #message p { font-size: 17px; margin: 6px 0 0; }
+    .symbole { font-size: 48px; margin-bottom: 2px; }
+    footer { display: none; }
+    *, #clavier button { cursor: none; }   /* écran tactile : pas de pointeur */
+  }
 </style>
 </head>
 <body class="mode-saisie">
@@ -48,8 +69,8 @@
 <main>
   <section class="carte">
     <div id="saisie">
-      <h1>Tape ta lettre</h1>
-      <p class="etapes"><span><b>1.</b> ta lettre au clavier</span><span>→</span><span><b>2.</b> glisse ton doigt sur le lecteur</span></p>
+      <h1>Touche ta lettre</h1>
+      <p class="etapes"><span><b>1.</b> ta lettre</span><span>→</span><span><b>2.</b> glisse ton doigt sur le lecteur</span></p>
       <div id="clavier"></div>
     </div>
     <div id="message">
@@ -73,6 +94,7 @@
   async function envoyer(lettre) {
     if (!document.body.classList.contains('mode-saisie')) return;
     document.body.className = 'mode-occupe info';   // tout de suite, sans attendre la prochaine actualisation
+    dernier = '';
     document.getElementById('titre').textContent = `Lettre ${lettre.toUpperCase()}`;
     document.getElementById('texte').textContent = 'Vérification…';
     try {
@@ -87,10 +109,14 @@
     e.preventDefault();
   });
 
+  let dernier = '';
   async function actualiser() {
     try {
       const r = await fetch('/etat', { cache: 'no-store' });
-      const e = await r.json();
+      const texte = await r.text();
+      if (texte === dernier) return;   // rien n'a changé : pas de redessin (l'écran SPI est lent)
+      dernier = texte;
+      const e = JSON.parse(texte);
       document.body.className = `mode-${e.mode} ${e.classe}`;
       document.getElementById('titre').textContent = e.titre;
       document.getElementById('texte').textContent = e.message;
@@ -101,6 +127,7 @@
     } catch (err) {
       document.getElementById('info-texte').textContent = 'Programme de la borne arrêté : redémarre la borne.';
       document.getElementById('info').classList.add('hors-ligne');
+      dernier = '';
     }
   }
 

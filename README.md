@@ -5,7 +5,7 @@ Contrôle des présences par empreinte digitale pour l'IUT de La Réunion, sur *
 | Pi | Adresse | Rôle | Service |
 | --- | --- | --- | --- |
 | Serveur | 192.168.41.10 | Site web (Flask), base **MariaDB**, toute la logique, API de la borne | `presences-web` |
-| Borne | 192.168.41.11 | Lecteur d'empreintes IBM + écran + clavier : l'étudiant tape **sa lettre** puis glisse son doigt | `presences-borne` |
+| Borne | 192.168.41.11 | Lecteur d'empreintes IBM + écran tactile 3.5" : l'étudiant touche **sa lettre** puis glisse son doigt | `presences-borne` |
 
 La borne ne garde aucune donnée sur les étudiants. Tout se pilote depuis le navigateur.
 
@@ -46,7 +46,8 @@ Après 5 échecs à la suite (lettre inconnue ou doigt refusé), la borne refuse
 
 ## Rôles
 
-- **Administration** : calendrier (glisser-déposer), import ADE (.ics), groupes TP/TD, étudiants
+- **Administration** : calendrier (glisser-déposer), emploi du temps **ADE mis à jour tout seul toutes les heures**
+  (lien « Générer URL » d'ADE collé dans **Import**) ou import d'un fichier .ics, groupes TP/TD, étudiants
   (lettre donnée à l'ajout, bouton **Changer** ; empreinte enregistrée avec le bouton **Empreinte**),
   comptes enseignants, corrections de présence avec motif, export CSV, journal, état de la **Borne**.
 - **Enseignant** : suivre l'appel des cours du jour, choisir sa politique de retard.
@@ -111,13 +112,20 @@ cd ~/sae502 && venv/bin/python creer_admin.py   # si aucun compte administrateur
 cat ~/sae502/.cle_lecteur              # clé à donner à la borne
 ```
 
-**Borne (192.168.41.11)**, lecteur IBM, écran et clavier branchés :
+**Borne (192.168.41.11)**, lecteur IBM branché en USB, écran tactile 3.5" enfiché sur les broches GPIO :
 
 ```bash
-bash ~/sae502/installer_borne.sh http://192.168.41.10:5000 <clé>          # lettre + empreinte (lecteur IBM)
-bash ~/sae502/installer_borne.sh http://192.168.41.10:5000 <clé> aucun    # lettre seule, sans lecteur (test)
-sudo reboot                                                               # l'écran s'ouvre en plein écran
+bash ~/sae502/installer_borne.sh http://192.168.41.10:5000 <clé>               # lecteur IBM + écran 3.5"
+bash ~/sae502/installer_borne.sh http://192.168.41.10:5000 <clé> ibm hdmi      # écran HDMI à la place
+bash ~/sae502/installer_borne.sh http://192.168.41.10:5000 <clé> aucun         # lettre seule, sans lecteur (test)
+sudo reboot                                                                    # l'écran s'ouvre en plein écran
 ```
+
+L'écran 3.5" (480×320, contrôleur ILI9486, tactile XPT2046, type « 3.5inch RPi LCD ») est activé dans
+`/boot/firmware/config.txt` (bloc « borne SAE502 », overlay `piscreen` en mode DRM, paysage). Si un écran HDMI
+est aussi branché, il est éteint pour que la page s'affiche sur le 3.5". Si le toucher tombe à côté
+(axes inversés), relancer l'installation avec un autre réglage puis redémarrer, par exemple :
+`TACTILE=invy bash ~/sae502/installer_borne.sh …` (essayer aussi `invx,invy`, `swapxy,invx`, `swapxy`).
 
 ## Mise à jour (sur chaque Pi)
 
@@ -130,7 +138,11 @@ bash ~/sae502/maj.sh
 - Serveur : `systemctl --user status presences-web --no-pager -n 20`
 - Borne : `systemctl --user status presences-borne --no-pager -n 20`
 - État de la borne vu par le serveur : page **Admin → Borne**.
+- Emploi du temps pas à jour : **Admin → Import** affiche la dernière mise à jour ADE et son résultat ;
+  bouton **Mettre à jour maintenant**. Un cours retiré d'ADE n'est supprimé que s'il est à venir, sans appel ni pointage.
 - Écran de la borne : `http://127.0.0.1:8080` sur la borne (Alt+F4 pour quitter le plein écran).
+- Écran 3.5" noir ou blanc : `wlr-randr` doit lister une sortie `SPI-1` ; sinon vérifier le bloc
+  « borne SAE502 » de `/boot/firmware/config.txt` et `sudo dmesg | grep -i ili9486`.
 - « Le serveur refuse la clé » : relancer `installer_borne.sh` avec la clé de **Admin → Borne**.
 - Tester le lecteur IBM : `/usr/bin/python3 ~/sae502/test_lecteur_ibm.py info`.
 

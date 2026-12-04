@@ -9,7 +9,9 @@ import os
 import re
 import base64
 import secrets
+import threading
 import time
+import urllib.request
 import unicodedata
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -195,6 +197,10 @@ SCHEMA = [
   etudiant_id INT,
   type VARCHAR(20) NOT NULL,
   message TEXT NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS reglage (
+  cle VARCHAR(64) PRIMARY KEY,
+  valeur TEXT
 )""",
 ]
 
@@ -845,9 +851,15 @@ def ics_description(desc):
     return groupes, personnes
 
 
-def importer_ics(contenu, ignorer_facultatif=True):
+def importer_ics(contenu, ignorer_facultatif=True, details=False):
+    """Crée ou met à jour les cours du fichier ADE. Avec details=True, renvoie aussi les UID vus dans le
+    fichier (cours ignorés compris) et la fin du dernier cours : sert à repérer les cours retirés d'ADE."""
     crees = maj = ignores = 0
+    vus, fin_max = set(), None
     for ev in ics_evenements(contenu):
+        uid = ev.get("UID", ("", []))[0].strip() or None
+        if uid:
+            vus.add(uid)
         intitule = re.sub(r"\s+", " ", ics_texte(ev.get("SUMMARY", ("", []))[0])).strip()[:120] or "Cours"
         if ignorer_facultatif and IGNORER.search(intitule):
             ignores += 1
@@ -860,6 +872,7 @@ def importer_ics(contenu, ignorer_facultatif=True):
         if not debut or not fin or fin <= debut:
             ignores += 1
             continue
+        fin_max = max(fin_max or fin, fin)
         salle = ", ".join(x.strip() for x in ics_texte(ev.get("LOCATION", ("", []))[0]).split(",") if x.strip())
         groupes, personnes = ics_description(ev.get("DESCRIPTION", ("", []))[0])
         for nom, promo in groupes:  # groupes inconnus : rattachés à leur promo
@@ -871,17 +884,123 @@ def importer_ics(contenu, ignorer_facultatif=True):
                 parents()[nom] = promo
         valeurs = (intitule, salle[:60] or "Non précisée", debut.isoformat(), fin.isoformat(),
                    normaliser_groupes(", ".join(n for n, _ in groupes)), ", ".join(personnes)[:120] or None)
-        uid = ev.get("UID", ("", []))[0].strip() or None
-        existant = db().execute("SELECT id FROM seance WHERE uid_ade = ?", (uid,)).fetchone() if uid else None
+        existant = db().execute("SELECT id, intitule, salle, debut, fin, groupe, enseignant FROM seance "
+                                "WHERE uid_ade = ?", (uid,)).fetchone() if uid else None
         if existant:
-            db().execute("UPDATE seance SET intitule = ?, salle = ?, debut = ?, fin = ?, groupe = ?, enseignant = ? "
-                         "WHERE id = ?", valeurs + (existant["id"],))
-            maj += 1
+            if tuple(existant)[1:] != valeurs:   # seulement si le cours a changé dans ADE
+                db().execute("UPDATE seance SET intitule = ?, salle = ?, debut = ?, fin = ?, groupe = ?, "
+                             "enseignant = ? WHERE id = ?", valeurs + (existant["id"],))
+                maj += 1
         else:
             db().execute("INSERT INTO seance (intitule, salle, debut, fin, groupe, enseignant, uid_ade) "
                          "VALUES (?,?,?,?,?,?,?)", valeurs + (uid,))
             crees += 1
+    if details:
+        return crees, maj, ignores, vus, fin_max
     return crees, maj, ignores
+
+
+# ---------------------------------------------------------------- synchronisation automatique avec ADE
+# Le lien d'abonnement ADE (« Générer URL » dans l'export) renvoie à chaque lecture l'emploi du temps
+# à jour : le serveur le relit toutes les heures (cours ajoutés, déplacés ou retirés).
+ADE_INTERVALLE = 3600       # secondes entre deux synchronisations réussies
+ADE_REESSAI = 600           # secondes avant de réessayer après un échec
+_ade_verrou = threading.Lock()
+_ade_demarrage = threading.Lock()
+_ade_fil = None
+
+
+def reglage(cle, defaut=None):
+    r = db().execute("SELECT valeur FROM reglage WHERE cle = ?", (cle,)).fetchone()
+    return r["valeur"] if r else defaut
+
+
+def regler(cle, valeur):
+    if valeur is None:
+        db().execute("DELETE FROM reglage WHERE cle = ?", (cle,))
+    else:
+        db().execute("INSERT INTO reglage (cle, valeur) VALUES (?, ?) ON DUPLICATE KEY UPDATE valeur = VALUES(valeur)",
+                     (cle, valeur))
+
+
+def lien_ade_valide(url):
+    url = (url or "").strip()
+    return url if re.fullmatch(r"https?://[^\s]{8,1000}", url) else None
+
+
+def telecharger_ade(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "presences-sae502"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        contenu = r.read(5_000_000).decode("utf-8", errors="replace")
+    if "BEGIN:VCALENDAR" not in contenu:
+        raise ValueError("le lien ne renvoie pas un calendrier .ics")
+    return contenu
+
+
+def synchroniser_ade(par="système"):
+    """Relit le lien ADE : crée, met à jour et retire les cours. Un cours n'est retiré que s'il est à venir,
+    dans la période couverte par ADE, et sans appel ni pointage (les présences déjà prises sont gardées)."""
+    url = reglage("ade_url")
+    if not url:
+        raise ValueError("aucun lien ADE enregistré")
+    with _ade_verrou:
+        now = maintenant()
+        regler("ade_tentative", now.isoformat())
+        db().commit()
+        try:
+            crees, maj, ignores, vus, fin_max = importer_ics(telecharger_ade(url), True, details=True)
+            supprimes = 0
+            if vus and fin_max:   # calendrier vide (ADE en panne ?) : on ne retire rien
+                candidats = db().execute(
+                    "SELECT id, uid_ade FROM seance s WHERE uid_ade IS NOT NULL AND debut > ? AND debut < ? "
+                    "AND NOT EXISTS (SELECT 1 FROM appel a WHERE a.seance_id = s.id) "
+                    "AND NOT EXISTS (SELECT 1 FROM pointage p WHERE p.seance_id = s.id)",
+                    (now.isoformat(), fin_max.isoformat())).fetchall()
+                for c in candidats:
+                    if c["uid_ade"] not in vus:
+                        db().execute("DELETE FROM controle WHERE seance_id = ? AND NOT EXISTS "
+                                     "(SELECT 1 FROM controle_pointage cp WHERE cp.controle_id = controle.id)", (c["id"],))
+                        db().execute("DELETE FROM seance WHERE id = ?", (c["id"],))
+                        supprimes += 1
+        except Exception as exc:
+            db().rollback()
+            regler("ade_resultat", f"Échec le {now:%d/%m à %H:%M} : {exc}")
+            regler("ade_ok", "0")
+            db().commit()
+            raise
+        bilan = f"{crees} ajoutés, {maj} modifiés, {supprimes} retirés"
+        if crees or maj or supprimes or par != "système":
+            db().execute("INSERT INTO journal (horodatage, utilisateur, action, detail) VALUES (?,?,?,?)",
+                         (now.isoformat(), par, "synchro_ade", bilan))
+        regler("ade_derniere_synchro", now.isoformat())
+        regler("ade_resultat", f"Dernière mise à jour le {now:%d/%m à %H:%M} : {bilan}.")
+        regler("ade_ok", "1")
+        db().commit()
+        return crees, maj, supprimes
+
+
+def boucle_ade():
+    while True:
+        try:
+            with app.app_context():
+                if reglage("ade_url"):
+                    derniere = reglage("ade_tentative")
+                    delai = ADE_INTERVALLE if reglage("ade_ok") == "1" else ADE_REESSAI
+                    if not derniere or (maintenant() - datetime.fromisoformat(derniere)).total_seconds() >= delai:
+                        synchroniser_ade()
+        except Exception as exc:   # ADE injoignable, etc. : on réessaiera plus tard
+            app.logger.warning("Synchronisation ADE : %s", exc)
+        time.sleep(60)
+
+
+@app.before_request
+def lancer_synchro_ade():
+    global _ade_fil
+    if _ade_fil is None:
+        with _ade_demarrage:
+            if _ade_fil is None:
+                _ade_fil = threading.Thread(target=boucle_ade, name="synchro-ade", daemon=True)
+                _ade_fil.start()
 
 
 @app.route("/admin/import", methods=["GET", "POST"])
@@ -901,7 +1020,36 @@ def admin_import():
         db().commit()
         flash(f"Import terminé : {crees} cours créés, {maj} mis à jour, {ignores} ignorés.", "ok")
         return redirect(url_for("admin_calendrier"))
-    return render_template("admin_import.html")
+    return render_template("admin_import.html", ade_url=reglage("ade_url"), ade_resultat=reglage("ade_resultat"),
+                           ade_ok=reglage("ade_ok") == "1")
+
+
+@app.route("/admin/import/ade", methods=["POST"])
+@connexion_requise("admin")
+def admin_import_ade():
+    action = request.form.get("action")
+    if action == "retirer":
+        for cle in ("ade_url", "ade_tentative", "ade_derniere_synchro", "ade_resultat", "ade_ok"):
+            regler(cle, None)
+        journaliser("synchro_ade", "lien ADE retiré : plus de mise à jour automatique")
+        db().commit()
+        flash("Lien ADE retiré : l'emploi du temps ne se met plus à jour tout seul.", "ok")
+        return redirect(url_for("admin_import"))
+    if action == "enregistrer":
+        url = lien_ade_valide(request.form.get("url"))
+        if not url:
+            flash("Colle le lien donné par ADE (bouton « Générer URL »), il commence par https://.", "ko")
+            return redirect(url_for("admin_import"))
+        regler("ade_url", url)
+        journaliser("synchro_ade", "lien ADE enregistré")
+        db().commit()
+    try:
+        crees, maj, supprimes = synchroniser_ade(par=session.get("identifiant", "?"))
+        flash(f"Emploi du temps à jour : {crees} cours ajoutés, {maj} modifiés, {supprimes} retirés. "
+              "Il se mettra à jour tout seul toutes les heures.", "ok")
+    except Exception as exc:
+        flash(f"Impossible de lire le calendrier ADE : {exc}", "ko")
+    return redirect(url_for("admin_import"))
 
 
 # ---------------------------------------------------------------- calendrier administration

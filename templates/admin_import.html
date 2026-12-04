@@ -3,6 +3,31 @@
 {% block contenu %}
 <h1>Importer l'emploi du temps</h1>
 <section class="carte">
+  <h2>Mise à jour automatique depuis ADE</h2>
+  <p>Dans ADE : choisis ta promo (ex. <b>BUT RT3</b>), clique sur <b>Exporter l'agenda</b> (Options), règle la période,
+     coche <b>ICalendar</b> puis <b>Générer URL</b>. Colle ici le lien obtenu : le serveur relit ADE <b>toutes les heures</b>
+     et ajoute, modifie ou retire les cours tout seul.</p>
+  <p class="aide">Un cours retiré d'ADE n'est supprimé que s'il est à venir et n'a encore ni appel ni pointage.</p>
+  {% if ade_resultat %}
+    <p class="flash {{ 'ok' if ade_ok else 'ko' }}">{{ ade_resultat }}</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('admin_import_ade') }}" class="pile">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <label>Lien ADE <input type="url" name="url" value="{{ ade_url or '' }}" placeholder="https://emploidutemps.univ-reunion.fr/jsp/custom/modules/plannings/anonymous_cal.jsp?…" required></label>
+    <div class="actions">
+      <button type="submit" name="action" value="enregistrer">Enregistrer et mettre à jour</button>
+    </div>
+  </form>
+  {% if ade_url %}
+  <form method="post" action="{{ url_for('admin_import_ade') }}" class="actions">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <button type="submit" name="action" value="synchroniser">Mettre à jour maintenant</button>
+    <button type="submit" name="action" value="retirer" class="secondaire">Retirer le lien</button>
+  </form>
+  {% endif %}
+</section>
+<section class="carte">
+  <h2>Ou importer un fichier .ics</h2>
   <p>Exporte ton emploi du temps depuis ADE au format <b>.ics</b>, puis envoie-le ici. Chaque cours est créé avec son intitulé, sa salle, ses groupes (TP1, TD2, BUT RT3…) et son enseignant.</p>
   <p class="aide">Tu peux réimporter un fichier mis à jour : les cours déjà importés sont modifiés, pas dupliqués.</p>
   <form method="post" enctype="multipart/form-data" class="pile">
