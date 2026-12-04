@@ -11,15 +11,18 @@
     <button type="submit">Enregistrer</button>
   </form>
 </section>
-{% if session.role in ('admin', 'enseignant') and not session.mdp_provisoire %}
+{% if session.role in ('admin', 'enseignant') and not session.mdp_provisoire and (lecteur_empreinte() or moi.modele) %}
 <section class="carte etroite">
   <h2>Mon empreinte</h2>
-  <p class="aide">{% if moi.empreinte_id is not none %}Empreinte enregistrée (position {{ moi.empreinte_id }}). Tu peux te connecter avec elle.
+  <p class="aide">{% if moi.modele %}Empreinte enregistrée le {{ moi.modele_le|date }}{% if moi.lettre %}, lettre <b class="lettre">{{ moi.lettre|upper }}</b>{% endif %}.
+    Pour te connecter avec elle, écris ton identifiant sur la page de connexion puis glisse ton doigt sur la borne.
     {% else %}Pas encore d'empreinte : enregistre-la pour te connecter sans mot de passe.{% endif %}
-    Tu dois être devant le lecteur, en dehors d'un cours.</p>
+    Tu dois être devant la borne (glisse le doigt 3 fois).</p>
+  {% if lecteur_empreinte() %}
   <button type="button" class="secondaire" data-empreinte-api="{{ url_for('mon_empreinte_creer') }}"
-          data-msg="msg-mon-empreinte" data-recharger="1">{{ 'Refaire mon empreinte' if moi.empreinte_id is not none else 'Enregistrer mon empreinte' }}</button>
+          data-msg="msg-mon-empreinte" data-recharger="1">{{ 'Refaire mon empreinte' if moi.modele else 'Enregistrer mon empreinte' }}</button>
   <p id="msg-mon-empreinte" class="empreinte-msg" hidden></p>
+  {% endif %}
 </section>
 <script src="{{ url_for('static', filename='empreinte.js') }}"></script>
 {% endif %}

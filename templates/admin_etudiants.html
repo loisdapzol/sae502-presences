@@ -4,25 +4,23 @@
 <h1>Étudiants</h1>
 <section class="carte">
   <h2>Ajouter un étudiant</h2>
-  <p class="aide">Clique sur <strong>Empreinte</strong> puis fais poser le doigt de l'étudiant deux fois sur le lecteur :
-    la position se remplit toute seule.</p>
-  <form method="post" class="grille" id="form-ajout" data-api="{{ url_for('api_empreinte_creer') }}">
+  <p class="aide">Une lettre (A, B, C…) lui est donnée toute seule. Clique ensuite sur <strong>Empreinte</strong> dans la liste
+    et fais glisser son doigt 3 fois sur le lecteur de la borne. Pour pointer, il tapera sa lettre sur la borne
+    puis glissera son doigt : le lecteur vérifie que c'est bien l'empreinte enregistrée pour cette lettre.</p>
+  <form method="post" class="grille">
     <input type="hidden" name="csrf" value="{{ csrf_token() }}">
     <label>Nom <input name="nom" required></label>
     <label>Prénom <input name="prenom" required></label>
     <label>Groupe
       <select name="groupe"><option value="">—</option>{% for g in groupes %}<option value="{{ g }}">{{ g }}</option>{% endfor %}</select>
     </label>
-    <label>Position empreinte <input name="empreinte_id" type="number" min="0" required></label>
-    <button type="button" id="btn-empreinte" class="secondaire">Empreinte</button>
     <button type="submit">Ajouter</button>
   </form>
-  <p id="msg-empreinte" class="empreinte-msg" hidden></p>
 </section>
 <section class="carte">
   <h2>Liste et comptes</h2>
   <div class="defile"><table>
-    <thead><tr><th>Nom</th><th>Prénom</th><th>Groupe</th><th class="num">Empreinte</th><th>Compte</th></tr></thead>
+    <thead><tr><th>Nom</th><th>Prénom</th><th>Groupe</th><th>Lettre</th>{% if lecteur_empreinte() %}<th>Empreinte</th>{% endif %}<th>Compte</th></tr></thead>
     <tbody>
     {% for e in etudiants %}
       <tr>
@@ -38,13 +36,21 @@
             <button type="submit">OK</button>
           </form>
         </td>
-        <td class="num">
-          {{ e.empreinte_id }}
+        <td>
+          <form method="post" action="{{ url_for('admin_nouvelle_lettre') }}" class="ligne">
+            <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+            <input type="hidden" name="etudiant_id" value="{{ e.id }}">
+            <b class="lettre">{{ (e.lettre or '—')|upper }}</b>
+            <button type="submit" class="secondaire petit" title="Autre lettre pour {{ e.prenom }} {{ e.nom }}">Changer</button>
+          </form>
+        </td>
+        {% if lecteur_empreinte() %}<td>
+          {{ ('le ' ~ (e.modele_le|date)) if e.a_modele else '—' }}
           <button type="button" class="secondaire petit" data-empreinte-api="{{ url_for('api_empreinte_creer') }}"
                   data-corps='{"etudiant_id": {{ e.id }}}' data-msg="msg-{{ e.id }}" data-recharger="1"
-                  title="Réenregistrer l'empreinte de {{ e.prenom }} {{ e.nom }}">Refaire</button>
+                  title="Enregistrer l'empreinte de {{ e.prenom }} {{ e.nom }}">{{ 'Refaire' if e.a_modele else 'Empreinte' }}</button>
           <p id="msg-{{ e.id }}" class="empreinte-msg" hidden></p>
-        </td>
+        </td>{% endif %}
         <td>
           <form method="post" action="{{ url_for('admin_compte', eid=e.id) }}" class="ligne">
             <input type="hidden" name="csrf" value="{{ csrf_token() }}">
@@ -61,7 +67,7 @@
         </td>
       </tr>
     {% else %}
-      <tr><td colspan="5" class="aide">Aucun étudiant.</td></tr>
+      <tr><td colspan="6" class="aide">Aucun étudiant.</td></tr>
     {% endfor %}
     </tbody>
   </table></div>

@@ -2,7 +2,8 @@
 {% block titre %}Mes présences{% endblock %}
 {% block contenu %}
 <h1>{{ e.prenom }} {{ e.nom }}</h1>
-<p class="aide">Groupe {{ e.groupe or '—' }}</p>
+<p class="aide">Groupe {{ e.groupe or '—' }} · Ta lettre sur la borne : <b class="lettre">{{ (e.lettre or '—')|upper }}</b>
+  {% if lecteur_empreinte() and not e.modele %} · empreinte pas encore enregistrée{% endif %}</p>
 <div class="chiffres">
   <div><b>{{ total.present }}</b> présences</div>
   <div><b>{{ total.retard }}</b> retards</div>

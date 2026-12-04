@@ -10,13 +10,16 @@
     <label>Mot de passe <input name="mot_de_passe" type="password" autocomplete="current-password" required></label>
     <button type="submit">Se connecter</button>
   </form>
+  {% if lecteur_empreinte() %}
   <div class="separateur"><span>ou</span></div>
   <div class="pile">
-    <p class="aide">Ou connecte-toi avec ton empreinte, devant le lecteur. Pendant un cours, écris d'abord ton identifiant au-dessus.</p>
+    <p class="aide">Ou connecte-toi avec ton empreinte : écris ton identifiant au-dessus, clique sur le bouton,
+      puis glisse ton doigt sur le lecteur de la borne.</p>
     <button type="button" id="btn-connexion-empreinte" class="secondaire"
             data-api="{{ url_for('login_empreinte_creer') }}">Se connecter avec mon empreinte</button>
     <p id="msg-connexion-empreinte" class="empreinte-msg" hidden></p>
   </div>
+  {% endif %}
 </section>
 <script src="{{ url_for('static', filename='empreinte.js') }}"></script>
 {% endblock %}

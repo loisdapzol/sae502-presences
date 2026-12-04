@@ -2,7 +2,7 @@
 {% block titre %}Comptes{% endblock %}
 {% block contenu %}
 <h1>Comptes enseignants et administrateurs</h1>
-<p class="aide">Un enseignant peut suivre l'appel des cours et choisir sa politique de retard. Le bouton Empreinte permet ensuite de se connecter au site avec le doigt (la personne doit être devant le lecteur, en dehors d'un cours). Les comptes étudiants se créent dans la page Étudiants.</p>
+<p class="aide">Un enseignant peut suivre l'appel des cours et choisir sa politique de retard. {% if lecteur_empreinte() %}Le bouton Empreinte permet ensuite de se connecter au site avec le doigt (la personne doit être devant la borne).{% endif %} Les comptes étudiants se créent dans la page Étudiants.</p>
 <section class="carte">
   <h2>Nouveau compte</h2>
   <form method="post" class="grille">
@@ -41,20 +41,30 @@
 <section class="carte">
   <h2>Tous les comptes</h2>
   <div class="defile"><table>
-    <thead><tr><th>Identifiant</th><th>Rôle</th><th>Empreinte</th><th>Mot de passe</th></tr></thead>
+    <thead><tr><th>Identifiant</th><th>Rôle</th><th>Lettre</th>{% if lecteur_empreinte() %}<th>Empreinte</th>{% endif %}<th>Mot de passe</th></tr></thead>
     <tbody>
     {% for c in comptes %}
       <tr>
         <td><b>{{ c.identifiant }}</b>{% if c.enseignant_ade %}<br><span class="aide">{{ c.enseignant_ade }}</span>{% endif %}
           {% if c.mdp_provisoire %}<span class="badge warn">mot de passe provisoire</span>{% endif %}</td>
         <td>{{ 'Administrateur' if c.role == 'admin' else 'Enseignant' }}</td>
-        <td class="num">
-          {{ c.empreinte_id if c.empreinte_id is not none else '—' }}
+        <td>
+          {% if c.lettre %}
+          <form method="post" action="{{ url_for('admin_nouvelle_lettre') }}" class="ligne">
+            <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+            <input type="hidden" name="utilisateur_id" value="{{ c.id }}">
+            <b class="lettre">{{ c.lettre|upper }}</b>
+            <button type="submit" class="secondaire petit" title="Autre lettre pour {{ c.identifiant }}">Changer</button>
+          </form>
+          {% else %}—{% endif %}
+        </td>
+        {% if lecteur_empreinte() %}<td>
+          {{ ('le ' ~ (c.modele_le|date)) if c.a_modele else '—' }}
           <button type="button" class="secondaire petit" data-empreinte-api="{{ url_for('api_empreinte_creer') }}"
                   data-corps='{"utilisateur_id": {{ c.id }}}' data-msg="msg-u{{ c.id }}" data-recharger="1"
-                  title="Enregistrer l'empreinte de {{ c.identifiant }}">{{ 'Refaire' if c.empreinte_id is not none else 'Empreinte' }}</button>
+                  title="Enregistrer l'empreinte de {{ c.identifiant }}">{{ 'Refaire' if c.a_modele else 'Empreinte' }}</button>
           <p id="msg-u{{ c.id }}" class="empreinte-msg" hidden></p>
-        </td>
+        </td>{% endif %}
         <td>
           <form method="post" action="{{ url_for('admin_compte_mdp', uid=c.id) }}" class="ligne">
             <input type="hidden" name="csrf" value="{{ csrf_token() }}">

@@ -144,7 +144,7 @@ label.case { flex-direction: row; align-items: center; gap: 8px; color: var(--te
 .fil li { padding: 8px 10px; border-left: 3px solid var(--bord); margin-bottom: 6px; border-radius: 4px; background: var(--fond); }
 .fil li.fil-present { border-left-color: var(--ok); }
 .fil li.fil-retard { border-left-color: var(--warn); }
-.fil li.fil-inconnu, .fil li.fil-refus { border-left-color: var(--ko); }
+.fil li.fil-inconnu, .fil li.fil-refus, .fil li.fil-doigt_refuse { border-left-color: var(--ko); }
 .fil li.nouveau { font-weight: 600; }
 .fil-h { color: var(--doux); font-variant-numeric: tabular-nums; margin-right: 8px; font-weight: 400; }
 
@@ -159,3 +159,7 @@ td .empreinte-msg { margin-top: 4px; padding: 4px 8px; font-size: .8rem; text-al
 .separateur { display: flex; align-items: center; gap: 10px; margin: 16px 0 8px; color: var(--doux); font-size: .85rem; }
 .separateur::before, .separateur::after { content: ""; flex: 1; border-top: 1px solid var(--bord); }
 .fil li.fil-controle { border-left-color: var(--info); }
+
+/* Lettre de la borne (a, b, c…) */
+.lettre { display: inline-block; min-width: 1.6em; text-align: center; font-size: 1.1em; padding: 1px 6px;
+          border-radius: 6px; background: #e3edf3; color: #0b6e8a; }

@@ -11,14 +11,16 @@
     <tbody>
       <tr><th>Dernier contact</th><td>{{ lecteur.maj|date }} {{ lecteur.maj|heure if lecteur.maj else 'jamais' }}</td></tr>
       <tr><th>Adresse de la borne</th><td>{{ lecteur.adresse or '—' }}</td></tr>
-      <tr><th>Capteur</th><td>{{ 'connecté' if lecteur.connecte else 'non connecté' }}</td></tr>
-      <tr><th>Pointages en attente sur la borne</th><td>{{ lecteur.en_attente }}</td></tr>
+      <tr><th>Borne</th><td>{{ 'prête' if lecteur.connecte else 'pas prête' }}</td></tr>
+      <tr><th>Lecteur d'empreintes</th><td>{{ 'branché' if lecteur.empreinte else "aucun (pointage par lettre seule)" }}</td></tr>
+      <tr><th>Codes en attente sur la borne</th><td>{{ lecteur.en_attente }}</td></tr>
     </tbody>
   </table></div>
 </section>
 <section class="carte">
   <h2>Installer ou reconfigurer la borne</h2>
-  <p class="aide">La borne (2e Raspberry Pi, avec le capteur) envoie chaque doigt posé à ce serveur par l'API
+  <p class="aide">La borne (2e Raspberry Pi avec le lecteur IBM, un écran et un clavier) affiche en plein écran
+    l'écran de pointage. L'étudiant tape sa lettre, glisse son doigt sur le lecteur, et la borne envoie le résultat à ce serveur par l'API
     <code>/api/lecteur/…</code>, avec la clé ci-dessous. Sur la borne, après avoir cloné le projet :</p>
   <pre><code>bash ~/sae502/installer_borne.sh {{ serveur }} &lt;clé&gt;</code></pre>
   <details>

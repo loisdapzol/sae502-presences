@@ -86,17 +86,7 @@ document.querySelectorAll('[data-empreinte-api]').forEach(btn => {
   }));
 });
 
-/* Page Étudiants : nouvel étudiant, la position obtenue remplit le champ du formulaire. */
-(() => {
-  const form = document.getElementById('form-ajout');
-  if (!form) return;
-  Empreinte.bouton(document.getElementById('btn-empreinte'), document.getElementById('msg-empreinte'), () => ({
-    base: form.dataset.api, corps: {},
-    apres(e) { if (e.statut === 'ok') form.elements.empreinte_id.value = e.position; },
-  }));
-})();
-
-/* Page de connexion : l'identifiant (s'il est écrit) part avec la demande ; obligatoire pendant un cours. */
+/* Page de connexion : l'identifiant part avec la demande (le lecteur vérifie le doigt de CE compte). */
 (() => {
   const btn = document.getElementById('btn-connexion-empreinte');
   if (!btn) return;

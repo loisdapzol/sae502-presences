@@ -4,11 +4,11 @@
 set -e
 cd "$(dirname "$0")"
 git pull --ff-only
-source venv/bin/activate
 systemctl --user daemon-reload
 
 if systemctl --user is-enabled presences-web.service >/dev/null 2>&1; then
-  pip install -q -r requirements.txt
+  venv/bin/pip install -q -r requirements.txt
+  [ -f .db_mariadb ] || echo "Base MariaDB pas encore installée : lance bash installer_mariadb.sh"
   # Ancienne version : le capteur était sur le serveur. Il est maintenant sur la borne.
   if systemctl --user is-enabled presences-lecteur.service >/dev/null 2>&1; then
     systemctl --user disable --now presences-lecteur.service
@@ -18,8 +18,7 @@ if systemctl --user is-enabled presences-web.service >/dev/null 2>&1; then
   echo "Serveur relancé : http://$(hostname -I | awk '{print $1}'):5000"
 fi
 if systemctl --user is-enabled presences-borne.service >/dev/null 2>&1; then
-  pip install -q pyfingerprint
-  systemctl --user restart presences-borne.service
+  systemctl --user restart presences-borne.service   # borne.py n'utilise que Python de base (+ libfprint si lecteur)
   echo "Borne relancée."
 fi
 if ! systemctl --user is-enabled presences-web.service >/dev/null 2>&1 \

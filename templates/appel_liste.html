@@ -3,7 +3,7 @@
 {% block contenu %}
 <h1>Appel</h1>
 <p class="lecteur-etat {{ 'ok' if lecteur.connecte else 'ko' }}">
-  <span class="pastille"></span> Lecteur d'empreintes : {{ lecteur.message }}
+  <span class="pastille"></span> Borne de pointage : {{ lecteur.message }}
 </p>
 <p class="aide">L'appel se lance tout seul 10 minutes avant le début de chaque cours et se ferme 15 minutes après la fin :
   les étudiants n'ont qu'à poser leur doigt. Tu peux aussi le démarrer plus tôt ou le terminer à la main.</p>

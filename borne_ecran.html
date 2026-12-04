@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="google" content="notranslate">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Borne de pointage</title>
+<style>
+  :root { --fond: #f4f6f9; --carte: #fff; --texte: #1c2430; --doux: #5f6b7a; --accent: #0b6e8a;
+          --ok: #2f8a4c; --ko: #c0392b; --info: #0b6e8a; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--fond); color: var(--texte);
+               font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; cursor: default; user-select: none; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 18px 32px;
+           background: var(--carte); border-bottom: 1px solid #dde3ea; }
+  header b { font-size: 22px; }
+  #heure { font-size: 28px; font-variant-numeric: tabular-nums; }
+  #info { padding: 12px 32px; font-size: 20px; color: var(--doux); display: flex; align-items: center; gap: 10px; }
+  .pastille { width: 14px; height: 14px; border-radius: 50%; background: var(--ok); flex: none; }
+  #info.hors-ligne .pastille { background: var(--ko); }
+  main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .carte { background: var(--carte); border-radius: 20px; box-shadow: 0 8px 30px rgba(0,0,0,.08);
+           padding: 36px 48px; width: min(720px, 100%); text-align: center; }
+  h1 { margin: 0 0 8px; font-size: 34px; }
+  .aide { margin: 0 0 24px; color: var(--doux); font-size: 19px; }
+  .etapes { display: flex; justify-content: center; gap: 12px; margin: 0 0 22px; font-size: 18px; color: var(--doux); }
+  .etapes b { color: var(--accent); }
+  #clavier { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; }
+  #clavier button { font-size: 28px; padding: 14px 0; border-radius: 12px; border: 1px solid #ccd5df;
+                    background: #fafbfc; color: var(--texte); cursor: pointer; text-transform: uppercase; }
+  #clavier button:active { background: #e3edf3; }
+  #message { display: none; }
+  #message h1 { font-size: 44px; }
+  #message p { font-size: 26px; margin: 12px 0 0; }
+  .ok #message h1 { color: var(--ok); }
+  .ko #message h1 { color: var(--ko); }
+  .info #message h1 { color: var(--info); }
+  .symbole { font-size: 90px; line-height: 1; margin-bottom: 8px; }
+  body:not(.mode-saisie) #saisie { display: none; }
+  body:not(.mode-saisie) #message { display: block; }
+  footer { text-align: center; padding: 10px; color: var(--doux); font-size: 15px; }
+</style>
+</head>
+<body class="mode-saisie">
+<header><b>Pointage SAÉ 502</b><span id="heure">--:--</span></header>
+<div id="info"><span class="pastille"></span><span id="info-texte">Connexion…</span></div>
+<main>
+  <section class="carte">
+    <div id="saisie">
+      <h1>Tape ta lettre</h1>
+      <p class="etapes"><span><b>1.</b> ta lettre au clavier</span><span>→</span><span><b>2.</b> glisse ton doigt sur le lecteur</span></p>
+      <div id="clavier"></div>
+    </div>
+    <div id="message">
+      <div class="symbole" id="symbole"></div>
+      <h1 id="titre"></h1>
+      <p id="texte"></p>
+    </div>
+  </section>
+</main>
+<footer>Ta lettre est affichée dans ton espace étudiant. Problème ? Va voir l'enseignant.</footer>
+<script>
+  const SYMBOLES = { ok: '✔', ko: '✖', info: 'ℹ' };
+  const clavier = document.getElementById('clavier');
+  'abcdefghijklmnopqrstuvwxyz'.split('').forEach(l => {
+    const b = document.createElement('button');
+    b.textContent = l;
+    b.addEventListener('click', () => envoyer(l));
+    clavier.appendChild(b);
+  });
+
+  async function envoyer(lettre) {
+    if (!document.body.classList.contains('mode-saisie')) return;
+    document.body.className = 'mode-occupe info';   // tout de suite, sans attendre la prochaine actualisation
+    document.getElementById('titre').textContent = `Lettre ${lettre.toUpperCase()}`;
+    document.getElementById('texte').textContent = 'Vérification…';
+    try {
+      await fetch('/lettre', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                               body: JSON.stringify({ lettre }) });
+    } catch (e) { /* l'état suivant dira ce qu'il en est */ }
+    actualiser();
+  }
+
+  document.addEventListener('keydown', e => {
+    if (/^[a-zA-Z]$/.test(e.key)) envoyer(e.key.toLowerCase());
+    e.preventDefault();
+  });
+
+  async function actualiser() {
+    try {
+      const r = await fetch('/etat', { cache: 'no-store' });
+      const e = await r.json();
+      document.body.className = `mode-${e.mode} ${e.classe}`;
+      document.getElementById('titre').textContent = e.titre;
+      document.getElementById('texte').textContent = e.message;
+      document.getElementById('symbole').textContent =
+        e.mode === 'resultat' ? (SYMBOLES[e.classe] || '') : (e.mode === 'doigt' ? '👆' : '⏳');
+      document.getElementById('info-texte').textContent = e.info;
+      document.getElementById('info').classList.toggle('hors-ligne', !e.en_ligne);
+    } catch (err) {
+      document.getElementById('info-texte').textContent = 'Programme de la borne arrêté : redémarre la borne.';
+      document.getElementById('info').classList.add('hors-ligne');
+    }
+  }
+
+  setInterval(() => {
+    document.getElementById('heure').textContent =
+      new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  }, 1000);
+  setInterval(actualiser, 500);
+  actualiser();
+</script>
+</body>
+</html>

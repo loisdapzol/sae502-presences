@@ -1,32 +1,46 @@
-"""Borne d'empreintes (2e Raspberry Pi, avec le capteur), lancée par systemd (presences-borne).
+"""Borne de pointage (2e Raspberry Pi, avec le lecteur d'empreintes IBM, un écran et un clavier),
+lancée par systemd (presences-borne).
 
-Elle ne garde aucune donnée sur les étudiants : tout est sur le serveur (site Flask, app.py).
-- Toutes les secondes : POST /api/lecteur/synchro → le serveur dit s'il y a un appel en cours
-  (lire les doigts) et donne la prochaine demande d'empreinte (enregistrement ou connexion au site).
-- Doigt posé pendant un appel : POST /api/lecteur/lecture avec la position trouvée dans le capteur.
-- Serveur injoignable : les lectures sont gardées dans file_attente.json avec leur heure, puis renvoyées.
+L'étudiant tape SA LETTRE (a, b, c…) au clavier, puis glisse son doigt sur le lecteur. L'écran est une page
+web locale http://127.0.0.1:8080 affichée en plein écran par Chromium (mode kiosque). La borne ne garde aucune donnée sur les étudiants :
+tout est sur le serveur (site Flask, app.py, base MariaDB).
+
+- Toutes les secondes : POST /api/lecteur/synchro → le serveur dit s'il y a un appel en cours et donne la
+  prochaine demande d'empreinte (seulement si un lecteur d'empreintes est branché).
+- Lettre tapée : POST /api/lecteur/identite {"lettre"} → le serveur renvoie l'empreinte enregistrée pour
+  cette lettre ; la puce du lecteur la compare au doigt glissé (oui / non) ; puis POST /api/lecteur/lecture
+  {"lettre", "correspond"} → présent / en retard / refusé, affiché à l'écran.
+- Serveur injoignable : pas de vérification possible (l'empreinte est sur le serveur) ; sans lecteur
+  (LECTEUR=aucun), les lettres tapées sont gardées dans file_attente.json avec leur heure, puis renvoyées.
+
+Lecteur IBM / UPEK TouchStrip (USB 0483:2016), piloté par libfprint : il sait seulement VÉRIFIER un doigt
+contre un modèle donné, pas retrouver à qui appartient un doigt. D'où la lettre tapée avant le doigt.
 
 Configuration (fichier borne.env, écrit par installer_borne.sh) :
-  SERVEUR=http://192.168.41.10:5000   CLE_LECTEUR=…   LECTEUR_PORT=/dev/ttyUSB0
+  SERVEUR=http://192.168.41.10:5000   CLE_LECTEUR=…   LECTEUR=ibm|aucun   PORT_ECRAN=8080
 """
+import base64
 import json
 import os
+import queue
+import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SERVEUR = os.environ.get("SERVEUR", "http://127.0.0.1:5000").rstrip("/")
 CLE = os.environ.get("CLE_LECTEUR", "")
-PORT = os.environ.get("LECTEUR_PORT", "/dev/ttyUSB0")
-VITESSE = int(os.environ.get("LECTEUR_VITESSE", "57600"))
+LECTEUR = os.environ.get("LECTEUR", "ibm").strip().lower()
+PORT_ECRAN = int(os.environ.get("PORT_ECRAN", "8080"))
 FICHIER_ATTENTE = os.environ.get("FILE_ATTENTE", os.path.join(BASE, "file_attente.json"))
+PAGE_ECRAN = os.path.join(BASE, "borne_ecran.html")
 INTERVALLE_SYNCHRO = 1.0      # secondes entre deux synchros avec le serveur
-PAUSE_APRES_DOIGT = 1.5       # secondes, le temps de retirer le doigt
-ATTENTE_DOIGT = 30            # secondes pour poser (ou retirer) le doigt lors d'une demande
+ATTENTE_DOIGT = 20            # secondes pour glisser le doigt
 DELAI_RESEAU = 4              # secondes avant d'abandonner une requête
-HORS_LIGNE_MAX = 3 * 3600     # serveur injoignable : on continue de lire au plus 3 h sur le dernier état connu
+RESULTAT_AFFICHE = 5          # secondes d'affichage du résultat avant de revenir au clavier
 
 
 def journal(*morceaux):
@@ -64,7 +78,7 @@ def api(chemin, donnees=None):
 def lire_attente():
     try:
         with open(FICHIER_ATTENTE) as fh:
-            return json.load(fh)
+            return [l for l in json.load(fh) if "lettre" in l]   # les anciennes lectures sont abandonnées
     except (OSError, ValueError):
         return []
 
@@ -76,205 +90,353 @@ def ecrire_attente(lectures):
     os.replace(tmp, FICHIER_ATTENTE)
 
 
-def garder(position, instant):
+def garder(lecture):
     lectures = lire_attente()
-    lectures.append({"position": position, "instant": instant})
+    lectures.append(lecture)
     ecrire_attente(lectures)
-    journal(f"Serveur injoignable : lecture gardée ({len(lectures)} en attente)")
+    journal(f"Serveur injoignable : lettre gardée ({len(lectures)} en attente)")
 
 
 def vider_attente():
-    """Renvoie les lectures gardées, la plus ancienne d'abord. L'âge permet au serveur de les dater."""
+    """Renvoie les lettres gardées, la plus ancienne d'abord. L'âge permet au serveur de les dater."""
     lectures = lire_attente()
     while lectures:
         l = lectures[0]
+        donnees = {"lettre": l["lettre"], "age": max(1, int(time.time() - l["instant"]))}
+        if "correspond" in l:
+            donnees["correspond"] = l["correspond"]
         try:
-            rep = api("/api/lecteur/lecture", {"position": l["position"], "age": int(time.time() - l["instant"])})
-            journal("Rattrapage :", rep.get("message"))
+            journal("Rattrapage :", api("/api/lecteur/lecture", donnees).get("message"))
         except RequeteRefusee:
-            journal("Rattrapage refusé par le serveur : lecture abandonnée")
+            journal("Rattrapage refusé par le serveur : lettre abandonnée")
         lectures.pop(0)
         ecrire_attente(lectures)
 
 
-# ---------------------------------------------------------------- capteur
-def ouvrir_capteur():
-    from pyfingerprint.pyfingerprint import PyFingerprint
-    capteur = PyFingerprint(PORT, VITESSE, 0xFFFFFFFF, 0x00000000)
-    if not capteur.verifyPassword():
-        raise RuntimeError("le capteur refuse le mot de passe")
-    return capteur
+# ---------------------------------------------------------------- écran (page web locale en plein écran)
+class Ecran:
+    """Ce que la page affiche : saisie de la lettre, consigne en cours, ou résultat. Lu par la page toutes les 0,5 s."""
+
+    def __init__(self):
+        self._verrou = threading.Lock()
+        self._etat = {"mode": "saisie", "titre": "", "message": "", "classe": "info",
+                      "info": "Connexion au serveur…", "en_ligne": False, "empreinte": LECTEUR != "aucun"}
+        self._jusqua = 0.0
+
+    def afficher(self, mode, titre, message="", classe="info", duree=None):
+        with self._verrou:
+            self._etat.update(mode=mode, titre=titre, message=message, classe=classe)
+            self._jusqua = time.monotonic() + duree if duree else 0.0
+
+    def info(self, **champs):
+        with self._verrou:
+            self._etat.update(champs)
+
+    def lire(self):
+        with self._verrou:
+            if self._jusqua and time.monotonic() > self._jusqua:
+                self._etat.update(mode="saisie", titre="", message="", classe="info")
+                self._jusqua = 0.0
+            return dict(self._etat)
 
 
-def position_libre(capteur, prises):
-    """Première position vide dans le capteur ET pas déjà attribuée dans la base du serveur."""
-    prises = set(prises)
-    capacite = capteur.getStorageCapacity()
-    for page in range((capacite + 255) // 256):
-        for i, occupee in enumerate(capteur.getTemplateIndex(page)):
-            pos = page * 256 + i
-            if pos < capacite and not occupee and pos not in prises:
-                return pos
-    raise RuntimeError("capteur plein")
+ECRAN = Ecran()
+LETTRES = queue.Queue()   # lettres tapées sur la page, traités par la boucle principale (seule à piloter le lecteur)
 
 
-def effacer(capteur, position):
-    if position is None:
-        return
+class PageEcran(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def envoyer(self, code, type_, corps):
+        self.send_response(code)
+        self.send_header("Content-Type", type_)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(corps)
+
+    def do_GET(self):
+        if self.path == "/etat":
+            self.envoyer(200, "application/json", json.dumps(ECRAN.lire()).encode())
+        elif self.path in ("/", "/index.html"):
+            with open(PAGE_ECRAN, "rb") as fh:
+                self.envoyer(200, "text/html; charset=utf-8", fh.read())
+        else:
+            self.envoyer(404, "text/plain", b"introuvable")
+
+    def do_POST(self):
+        if self.path != "/lettre":
+            return self.envoyer(404, "text/plain", b"introuvable")
+        try:
+            longueur = min(int(self.headers.get("Content-Length") or 0), 1000)
+            lettre = str(json.loads(self.rfile.read(longueur) or b"{}").get("lettre", "")).strip().lower()
+        except ValueError:
+            lettre = ""
+        if len(lettre) != 1 or not "a" <= lettre <= "z":
+            return self.envoyer(400, "application/json", b'{"erreur": "une lettre attendue"}')
+        if ECRAN.lire()["mode"] != "saisie":
+            return self.envoyer(409, "application/json", b'{"erreur": "borne occup\\u00e9e"}')
+        ECRAN.afficher("occupe", "Vérification…")
+        LETTRES.put(lettre)
+        self.envoyer(202, "application/json", b"{}")
+
+
+def demarrer_page():
+    serveur = ThreadingHTTPServer(("127.0.0.1", PORT_ECRAN), PageEcran)
+    threading.Thread(target=serveur.serve_forever, daemon=True).start()
+    journal(f"Écran de la borne : http://127.0.0.1:{PORT_ECRAN}")
+
+
+# ---------------------------------------------------------------- lecteur d'empreintes IBM (optionnel)
+class LecteurIBM:
+    """Lecteur IBM / UPEK TouchStrip (USB 0483:2016) piloté par libfprint (paquets gir1.2-fprint-2.0, python3-gi).
+    La puce du lecteur fait tout (image, minuties, comparaison) : on n'obtient qu'un modèle opaque à
+    l'enregistrement, et un oui / non à la vérification."""
+
+    def __init__(self):
+        import gi
+        gi.require_version("FPrint", "2.0")
+        from gi.repository import FPrint, Gio, GLib
+        self.FPrint, self.Gio, self.GLib = FPrint, Gio, GLib
+        self.ctx = FPrint.Context()   # à garder : s'il est libéré, libusb se ferme sous le lecteur ouvert
+        self.ctx.enumerate()
+        appareils = self.ctx.get_devices()
+        if not appareils:
+            raise RuntimeError("aucun lecteur USB 0483:2016 détecté")
+        self.dev = appareils[0]
+        self.dev.open_sync(None)
+        self.etapes = self.dev.get_nr_enroll_stages()
+
+    def fermer(self):
+        try:
+            self.dev.close_sync(None)
+        except Exception:
+            pass
+
+    def _annulable(self, delai):
+        c = self.Gio.Cancellable()
+        minuteur = threading.Timer(delai, c.cancel)
+        minuteur.start()
+        return c, minuteur
+
+    def _reessayer(self, err):
+        """Balayage raté (trop court, doigt de travers…) : on peut recommencer."""
+        return "retry" in (err.domain or "")
+
+    def verifier(self, modele, consigne):
+        """True / False, ou None si aucun doigt dans le temps imparti."""
+        empreinte = self.FPrint.Print.deserialize(modele)
+        for essai in range(3):
+            c, minuteur = self._annulable(ATTENTE_DOIGT)
+            try:
+                correspond, _lu = self.dev.verify_sync(empreinte, c, None, None)
+                return bool(correspond)
+            except self.GLib.Error as err:
+                if c.is_cancelled():
+                    return None
+                if not self._reessayer(err) or essai == 2:
+                    raise
+                consigne(self.CONSEILS.get(err.code, self.CONSEILS[0]))
+            finally:
+                minuteur.cancel()
+        return None
+
+    # Balayage raté pendant l'enregistrement : codes FP_DEVICE_RETRY de libfprint → conseil en français.
+    CONSEILS = {0: "Balayage raté : recommence.",
+                1: "Balayage trop court : pose le doigt plus haut et glisse jusqu'au bout.",
+                2: "Doigt pas centré : glisse-le bien au milieu du lecteur.",
+                3: "Retire ton doigt, puis glisse-le à nouveau.",
+                4: "Trop rapide : glisse ton doigt plus lentement."}
+    ESSAIS_ENREGISTREMENT = 5
+
+    def enregistrer(self, nom, consigne):
+        """Enregistre un doigt (plusieurs balayages). Renvoie le modèle (octets) ou None si temps écoulé.
+
+        Le pilote upekts de libfprint 1.94 abandonne tout l'enregistrement quand le lecteur renvoie un code
+        d'état qu'il ne connaît pas (« Unrecognised scan status code », par exemple 0x05 après un balayage
+        raté) : on rouvre alors le lecteur et on recommence, au lieu d'échouer."""
+        for essai in range(1, self.ESSAIS_ENREGISTREMENT + 1):
+            modele = self.FPrint.Print.new(self.dev)
+            modele.set_username(nom[:40])
+
+            def progression(*args):
+                etape = next((a for a in args if isinstance(a, int) and not isinstance(a, bool)), 0)
+                erreur = next((a for a in args if isinstance(a, self.GLib.Error)), None)
+                if erreur is not None:
+                    consigne(self.CONSEILS.get(erreur.code, self.CONSEILS[0]))
+                elif etape < self.etapes:
+                    consigne(f"Balayage {etape}/{self.etapes} réussi : glisse encore le doigt.")
+                else:
+                    consigne("Dernier balayage réussi : enregistrement…")
+
+            c, minuteur = self._annulable(ATTENTE_DOIGT * self.etapes)
+            try:
+                resultat = self.dev.enroll_sync(modele, c, progression, None)
+                break
+            except self.GLib.Error as err:
+                if c.is_cancelled():
+                    return None
+                if "Unrecognised scan status" not in (err.message or "") or essai == self.ESSAIS_ENREGISTREMENT:
+                    raise
+                journal(f"Enregistrement : {err.message} (essai {essai}), on recommence")
+                consigne(f"Balayage non reconnu par le lecteur : on recommence ({essai + 1}/{self.ESSAIS_ENREGISTREMENT}). "
+                         "Glisse ton doigt à plat, régulièrement, de haut en bas.")
+                self.fermer()               # le pilote a abandonné : on remet le lecteur à zéro
+                self.dev.open_sync(None)
+            finally:
+                minuteur.cancel()
+        donnees = resultat.serialize()
+        if isinstance(donnees, tuple):
+            donnees = next(x for x in donnees if not isinstance(x, bool))
+        return bytes(donnees)
+
+
+def ouvrir_lecteur():
+    if LECTEUR == "ibm":
+        return LecteurIBM()
+    raise RuntimeError(f"LECTEUR={LECTEUR} inconnu (aucun ou ibm)")
+
+
+# ---------------------------------------------------------------- lettre tapée, puis doigt
+CLASSES = {"present": "ok", "retard": "ok", "controle": "ok", "deja": "info", "info": "info"}
+
+
+def afficher_resultat(rep):
+    classe = CLASSES.get(rep.get("type"), "ko")
+    titre = {"ok": "C'est noté !", "info": "Déjà fait"}.get(classe, "Refusé")
+    ECRAN.afficher("resultat", titre, rep.get("message") or "", classe, RESULTAT_AFFICHE)
+    journal(rep.get("message"))
+
+
+def traiter_lettre(lecteur, lettre):
+    instant = time.time()
     try:
-        capteur.deleteTemplate(int(position))
-        journal(f"Empreinte n° {position} effacée du capteur")
-    except Exception as err:
-        journal(f"Empreinte n° {position} non effacée :", repr(err))
+        if lecteur is None:
+            afficher_resultat(api("/api/lecteur/lecture", {"lettre": lettre, "age": 0}))
+            return
+        ident = api("/api/lecteur/identite", {"lettre": lettre})
+        if not ident.get("ok"):
+            ECRAN.afficher("resultat", "Refusé", ident.get("message") or "Lettre inconnue.", "ko", RESULTAT_AFFICHE)
+            return
+        ECRAN.afficher("doigt", f"Lettre {lettre.upper()} : {ident.get('prenom') or ident.get('nom')}",
+                       "Glisse ton doigt sur le lecteur, de haut en bas.")
+        correspond = lecteur.verifier(base64.b64decode(ident["modele"]),
+                                      lambda m: ECRAN.afficher("doigt", "Encore une fois", m, "ko"))
+        if correspond is None:
+            ECRAN.afficher("resultat", "Temps écoulé", "Aucun doigt détecté : retape ta lettre.", "ko", RESULTAT_AFFICHE)
+            return
+        afficher_resultat(api("/api/lecteur/lecture", {"lettre": lettre, "correspond": correspond, "age": 0}))
+    except RequeteRefusee:
+        ECRAN.afficher("resultat", "Refusé", "Le serveur refuse cette lettre.", "ko", RESULTAT_AFFICHE)
+    except ServeurInjoignable:
+        if lecteur is None:
+            garder({"lettre": lettre, "instant": instant})
+            ECRAN.afficher("resultat", "Lettre gardée", "Serveur injoignable : ta lettre est gardée et sera envoyée "
+                           "dès que possible.", "info", RESULTAT_AFFICHE)
+        else:
+            ECRAN.afficher("resultat", "Serveur injoignable", "Réessaie dans un instant.", "ko", RESULTAT_AFFICHE)
 
 
-# ---------------------------------------------------------------- demandes du site (enregistrement, connexion)
-class DemandeArretee(Exception):
-    """Annulée depuis le site, terminée par le serveur, ou temps écoulé."""
-
-
-def etape(d, message=None):
-    if not api(f"/api/lecteur/demande/{d['id']}/etape", {"message": message}).get("continuer"):
-        raise DemandeArretee()
-    if message:
-        journal(f"Demande {d['id']} : {message}")
+# ---------------------------------------------------------------- demandes envoyées par le site
+def etape(d, message):
+    ECRAN.afficher("occupe", d["titre_ecran"], message)
+    try:
+        return api(f"/api/lecteur/demande/{d['id']}/etape", {"message": message}).get("continuer", False)
+    except ServeurInjoignable:
+        return True
 
 
 def fin(d, statut, **champs):
     rep = api(f"/api/lecteur/demande/{d['id']}/fin", {"statut": statut, **champs})
     journal(f"Demande {d['id']} ({d['type']}) : {rep.get('message')}")
+    classe = "ok" if rep.get("statut") == "ok" else "ko"
+    ECRAN.afficher("resultat", d["titre_ecran"], rep.get("message") or "", classe, RESULTAT_AFFICHE)
     return rep
 
 
-def attendre(capteur, d, doigt_pose):
-    """Attend que le doigt soit posé (doigt_pose=True) ou retiré, en vérifiant chaque seconde
-    auprès du serveur que la demande n'a pas été annulée."""
-    limite, verif = time.monotonic() + ATTENTE_DOIGT, time.monotonic()
-    while capteur.readImage() != doigt_pose:
-        if time.monotonic() > limite:
-            fin(d, "expire", message="Temps écoulé : aucun doigt détecté.")
-            raise DemandeArretee()
-        if time.monotonic() - verif > 1:
-            verif = time.monotonic()
-            etape(d)
-        time.sleep(0.1)
-
-
-def enrolement(capteur, d):
-    etape(d, "Pose le doigt sur le lecteur")
-    attendre(capteur, d, True)
-    capteur.convertImage(0x01)
-    deja, _score = capteur.searchTemplate()
-    if deja >= 0:   # déjà dans le capteur : le serveur dit s'il est libre ou à quelqu'un d'autre
-        rep = fin(d, "ok", position=deja, deja=True)
-        effacer(capteur, rep.get("effacer"))
-        return
-    etape(d, "Retire le doigt…")
-    attendre(capteur, d, False)
-    etape(d, "Repose le même doigt")
-    attendre(capteur, d, True)
-    capteur.convertImage(0x02)
-    if capteur.compareCharacteristics() == 0:
-        fin(d, "echec", message="Les deux lectures ne correspondent pas : recommence avec le même doigt.")
-        return
-    capteur.createTemplate()
-    position = position_libre(capteur, d.get("positions_prises") or [])
-    capteur.storeTemplate(position, 0x01)
-    rep = fin(d, "ok", position=position, deja=False)
-    if rep.get("statut") != "ok":
-        effacer(capteur, position)   # le serveur a refusé : on ne garde pas une empreinte orpheline
-    effacer(capteur, rep.get("effacer") if rep.get("effacer") != position else None)
-
-
-def connexion(capteur, d):
-    etape(d, "Pose ton doigt sur le lecteur")
-    attendre(capteur, d, True)
-    capteur.convertImage(0x01)
-    position, _score = capteur.searchTemplate()
-    fin(d, "ok", position=position)
-
-
-def traiter_demande(capteur, d):
+def traiter_demande(lecteur, d):
+    """Enregistrement d'une empreinte (admin) ou connexion au site par empreinte."""
     try:
-        (enrolement if d["type"] == "enrolement" else connexion)(capteur, d)
-    except DemandeArretee:
-        journal(f"Demande {d['id']} arrêtée (annulée ou temps écoulé)")
-    except (ServeurInjoignable, RequeteRefusee):
-        journal(f"Demande {d['id']} abandonnée : le serveur ne répond pas")
-    except Exception:
+        if d["type"] == "enrolement":
+            d["titre_ecran"] = f"Enregistrement : {d['nom']}"
+            etape(d, f"Glisse le doigt {lecteur.etapes} fois sur le lecteur")
+            modele = lecteur.enregistrer(d["nom"], lambda m: etape(d, m))
+            if modele is None:
+                fin(d, "expire")
+            else:
+                fin(d, "ok", modele=base64.b64encode(modele).decode())
+        else:
+            d["titre_ecran"] = f"Connexion au site : {d['identifiant']}"
+            etape(d, "Glisse ton doigt sur le lecteur")
+            correspond = lecteur.verifier(base64.b64decode(d["modele"]), lambda m: etape(d, m))
+            if correspond is None:
+                fin(d, "expire")
+            else:
+                fin(d, "ok", correspond=correspond)
+    except (ServeurInjoignable, RequeteRefusee) as err:
+        journal(f"Demande {d['id']} abandonnée : {err}")
+        ECRAN.afficher("saisie", "")
+    except Exception as err:
         try:
-            fin(d, "echec", message="Erreur du lecteur, réessaie.")
+            fin(d, "echec", message=f"Erreur du lecteur : {err}")
         except (ServeurInjoignable, RequeteRefusee):
             pass
         raise
-    time.sleep(PAUSE_APRES_DOIGT)
 
 
 # ---------------------------------------------------------------- boucle principale
-def lire_doigt(capteur):
-    """Doigt posé pendant un appel : envoie sa position au serveur (ou la garde si le serveur est injoignable)."""
-    capteur.convertImage(0x01)
-    position, _score = capteur.searchTemplate()
-    instant = time.time()
-    try:
-        vider_attente()
-        rep = api("/api/lecteur/lecture", {"position": position, "age": 0})
-        journal(rep.get("message"))
-    except RequeteRefusee:
-        journal("Lecture refusée par le serveur")
-    except ServeurInjoignable:
-        garder(position, instant)
-    time.sleep(PAUSE_APRES_DOIGT)
-
-
 def main():
     if not CLE:
         raise SystemExit("CLE_LECTEUR manquante : lance installer_borne.sh avec l'adresse du serveur et la clé")
-    journal(f"Borne démarrée (serveur {SERVEUR}, capteur {PORT})")
-    capteur, erreur_capteur = None, ""
-    lire, derniere_synchro, dernier_succes, hors_ligne = False, 0.0, time.monotonic(), False
+    journal(f"Borne démarrée (serveur {SERVEUR}, lecteur d'empreintes : {LECTEUR})")
+    demarrer_page()
+    lecteur, erreur_lecteur, dernier_essai = None, "", 0.0
+    derniere_synchro, hors_ligne = 0.0, False
     while True:
         try:
-            if capteur is None:
+            if LECTEUR != "aucun" and lecteur is None and time.monotonic() - dernier_essai > 10:
+                dernier_essai = time.monotonic()
                 try:
-                    capteur = ouvrir_capteur()
-                    erreur_capteur = ""
-                    journal("Capteur connecté")
-                except Exception as err:  # câble débranché, mauvais port, droits…
-                    erreur_capteur = f"Capteur non détecté sur {PORT} : vérifie le câble USB ({err.__class__.__name__})"
+                    lecteur = ouvrir_lecteur()
+                    erreur_lecteur = ""
+                    journal("Lecteur d'empreintes connecté")
+                except Exception as err:  # débranché, droits USB, paquets manquants…
+                    erreur_lecteur = f"Lecteur d'empreintes non détecté ({err})"[:200]
             if time.monotonic() - derniere_synchro >= INTERVALLE_SYNCHRO:
                 derniere_synchro = time.monotonic()
+                pret = LECTEUR == "aucun" or lecteur is not None
                 try:
-                    rep = api("/api/lecteur/synchro", {"capteur": capteur is not None, "message": erreur_capteur,
-                                                       "en_attente": len(lire_attente())})
+                    rep = api("/api/lecteur/synchro", {
+                        "capteur": pret, "empreinte": lecteur is not None, "message": erreur_lecteur,
+                        "en_attente": len(lire_attente()), "occupe": ECRAN.lire()["mode"] != "saisie"})
                     if hors_ligne:
                         journal("Serveur de nouveau joignable")
                         hors_ligne = False
-                    dernier_succes = time.monotonic()
-                    lire = bool(rep.get("appel_en_cours"))
+                    ECRAN.info(info=rep.get("message") or "", en_ligne=True, empreinte=lecteur is not None)
                     vider_attente()
-                    if capteur is not None and rep.get("demande"):
-                        traiter_demande(capteur, rep["demande"])
+                    if lecteur is not None and rep.get("demande"):
+                        traiter_demande(lecteur, rep["demande"])
                         continue
                 except RequeteRefusee as err:
                     journal("Synchro refusée par le serveur :", err)
                 except ServeurInjoignable as err:
                     if not hors_ligne:
-                        journal(f"Serveur injoignable ({err}) : la borne garde les pointages")
+                        journal(f"Serveur injoignable ({err})")
                         hors_ligne = True
-                    if time.monotonic() - dernier_succes > HORS_LIGNE_MAX:
-                        lire = False
-            if capteur is None:
-                time.sleep(5)
+                    ECRAN.info(info="Serveur injoignable : pointage impossible pour l'instant.",
+                               en_ligne=False)
+            try:
+                lettre = LETTRES.get(timeout=0.2)
+            except queue.Empty:
                 continue
-            if lire and capteur.readImage():
-                lire_doigt(capteur)
-            else:
-                time.sleep(0.1)
+            traiter_lettre(lecteur, lettre)
         except Exception as err:
-            journal("Erreur capteur :", repr(err))
-            capteur = None
-            time.sleep(3)
+            journal("Erreur :", repr(err))
+            ECRAN.afficher("resultat", "Erreur", "Problème sur la borne : réessaie.", "ko", RESULTAT_AFFICHE)
+            if lecteur is not None:
+                lecteur.fermer()
+                lecteur = None
+            time.sleep(2)
 
 
 if __name__ == "__main__":

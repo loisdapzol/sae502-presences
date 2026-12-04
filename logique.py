@@ -1,7 +1,11 @@
 """Logique des présences côté serveur : appels automatiques, pointages, contrôles aléatoires,
 fin des demandes d'empreinte. Utilisée par le site (app.py) et son API pour la borne.
 
-Toutes les fonctions prennent la connexion SQLite en premier argument (row_factory = sqlite3.Row).
+Lecteur IBM (UPEK TouchStrip) : il sait seulement VÉRIFIER un doigt contre un modèle donné, pas
+retrouver à qui il appartient. Chaque personne a donc une lettre (a, b, c…) : sur la borne, elle tape sa lettre, la borne récupère
+le modèle d'empreinte de cette personne, puis la puce du lecteur dit si le doigt correspond.
+
+Toutes les fonctions prennent la connexion à la base en premier argument (basedb.Connexion).
 """
 import random
 from datetime import datetime, timedelta
@@ -12,7 +16,6 @@ FERMETURE_AUTO = timedelta(minutes=15)  # et se ferme 15 min après la fin
 DUREE_CONTROLE = timedelta(minutes=5)   # cours en autonomie : durée d'un contrôle aléatoire
 MARGE_DEBUT_CONTROLE = timedelta(minutes=15)  # pas de contrôle dans les 15 premières minutes
 MARGE_FIN_CONTROLE = timedelta(minutes=10)    # ni dans les 10 dernières
-ATTENTE_CONNEXION = timedelta(seconds=30)     # connexion par empreinte pendant un cours
 HASARD = random.SystemRandom()          # horaires des contrôles imprévisibles
 
 
@@ -113,36 +116,55 @@ def seuil_retard(db, a):
     return timedelta(minutes=r[0] if r and r[0] is not None else SEUIL_RETARD_DEFAUT)
 
 
-# ---------------------------------------------------------------- à qui est ce doigt ?
-def proprietaire(db, position):
+# ---------------------------------------------------------------- à qui est cette lettre ?
+LETTRES = "abcdefghijklmnopqrstuvwxyz"
+
+
+class PlusDeLettre(Exception):
+    """Les 26 lettres sont déjà données."""
+
+
+def nouvelle_lettre(db, sauf=None):
+    """Première lettre libre (a, b, c…), unique parmi les étudiants et le personnel."""
+    prises = {r[0] for r in db.execute("SELECT lettre FROM etudiant WHERE lettre IS NOT NULL UNION "
+                                       "SELECT lettre FROM utilisateur WHERE lettre IS NOT NULL")}
+    for lettre in LETTRES:
+        if lettre not in prises and lettre != sauf:
+            return lettre
+    raise PlusDeLettre("Plus de lettre libre : 26 personnes au maximum sur la borne.")
+
+
+def lettre_valide(texte):
+    lettre = str(texte or "").strip().lower()
+    return lettre if len(lettre) == 1 and lettre in LETTRES else None
+
+
+def par_lettre(db, lettre):
     """('etudiant', ligne etudiant), ('personnel', ligne utilisateur) ou (None, None)."""
-    if position is None or position < 0:
+    lettre = lettre_valide(lettre)
+    if not lettre:
         return None, None
-    e = db.execute("SELECT * FROM etudiant WHERE empreinte_id = ?", (position,)).fetchone()
+    e = db.execute("SELECT * FROM etudiant WHERE lettre = ?", (lettre,)).fetchone()
     if e is not None:
         return "etudiant", e
-    u = db.execute("SELECT * FROM utilisateur WHERE empreinte_id = ? AND role != 'etudiant'", (position,)).fetchone()
+    u = db.execute("SELECT * FROM utilisateur WHERE lettre = ? AND role != 'etudiant'", (lettre,)).fetchone()
     if u is not None:
         return "personnel", u
     return None, None
 
 
+def identite_du_compte(db, compte):
+    """Pour un compte du site : la ligne qui porte la lettre et l'empreinte (l'étudiant, ou le compte lui-même)."""
+    if compte is None:
+        return None, None
+    if compte["role"] == "etudiant":
+        e = db.execute("SELECT * FROM etudiant WHERE id = ?", (compte["etudiant_id"],)).fetchone()
+        return ("etudiant", e) if e is not None else (None, None)
+    return "personnel", compte
+
+
 def libelle(type_, ligne):
     return f"{ligne['prenom']} {ligne['nom']}" if type_ == "etudiant" else ligne["identifiant"]
-
-
-def compte_de(db, type_, ligne):
-    if type_ == "personnel":
-        return ligne
-    if type_ == "etudiant":
-        return db.execute("SELECT * FROM utilisateur WHERE role = 'etudiant' AND etudiant_id = ?",
-                          (ligne["id"],)).fetchone()
-    return None
-
-
-def positions_prises(db):
-    return sorted(r[0] for r in db.execute("SELECT empreinte_id FROM etudiant UNION "
-                                           "SELECT empreinte_id FROM utilisateur WHERE empreinte_id IS NOT NULL"))
 
 
 # ---------------------------------------------------------------- pointage
@@ -153,20 +175,22 @@ def evenement(db, seance_id, etudiant_id, type_, message):
     return type_, message
 
 
-def pointer(db, position, quand):
-    """Un doigt posé sur la borne à l'instant `quand`. Renvoie (type, message)."""
+def pointer(db, lettre, correspond, quand):
+    """Lettre tapée sur la borne à l'instant `quand`, puis doigt glissé : `correspond` dit si c'est bien
+    l'empreinte de cette personne (None = borne sans lecteur, la lettre suffit). Renvoie (type, message)."""
     appels = appels_a(db, quand)
     if not appels:
         return "hors_appel", "Aucun appel en cours : pointage ignoré"
     sid0 = appels[0]["seance_id"]
-    if position is None or position < 0:
-        return evenement(db, sid0, None, "inconnu", "Empreinte inconnue : réessaie ou va voir l'enseignant")
-    type_, e = proprietaire(db, position)
+    type_, e = par_lettre(db, lettre)
     if type_ is None:
-        return evenement(db, sid0, None, "inconnu", f"Empreinte n° {position} enregistrée mais liée à personne")
-    if type_ == "personnel":
-        return evenement(db, sid0, None, "info", f"{e['identifiant']} : empreinte du personnel, pas de pointage")
+        return evenement(db, sid0, None, "inconnu", "Lettre inconnue : réessaie ou va voir l'enseignant")
     nom = libelle(type_, e)
+    if correspond is False:
+        return evenement(db, sid0, e["id"] if type_ == "etudiant" else None, "doigt_refuse",
+                         f"Lettre {e['lettre'].upper()} : l'empreinte ne correspond pas, réessaie")
+    if type_ == "personnel":
+        return evenement(db, sid0, None, "info", f"{nom} : personnel, pas de pointage")
     les_miens = [a for a in appels if concerne(db, a["groupe"], e["groupe"])]
     if not les_miens:
         return evenement(db, sid0, e["id"], "refus", f"{nom} n'a pas cours en ce moment (groupe {e['groupe'] or '—'})")
@@ -206,83 +230,37 @@ def terminer(db, d, statut, message, **champs):
     db.commit()
 
 
-def connecter_si_attendu(db, position):
-    """Pendant un cours : connecte la personne qui a écrit son identifiant puis posé SON doigt."""
-    type_, ligne = proprietaire(db, position)
-    compte = compte_de(db, type_, ligne)
-    if compte is None:
-        return
-    d = db.execute("SELECT * FROM lecteur_demande WHERE type = 'connexion' AND statut = 'en_cours' "
-                   "AND identifiant = ? ORDER BY id DESC LIMIT 1", (compte["identifiant"],)).fetchone()
-    if d is not None:
-        terminer(db, d, "ok", "Empreinte reconnue.", resultat_utilisateur_id=compte["id"])
-
-
-def expirer_connexions(db):
-    limite = (maintenant() - ATTENTE_CONNEXION).isoformat()
-    db.execute("UPDATE lecteur_demande SET statut = 'expire', etape = 'Temps écoulé : aucun doigt détecté.', "
-               "termine_le = ? WHERE type = 'connexion' AND statut = 'en_cours' AND identifiant IS NOT NULL "
-               "AND cree_le < ?", (maintenant().isoformat(), limite))
-    db.commit()
-
-
-def est_la_cible(d, type_, ligne):
-    return ((type_ == "etudiant" and ligne["id"] == d["etudiant_id"]) or
-            (type_ == "personnel" and ligne["id"] == d["utilisateur_id"]))
-
-
-def associer(db, d, position):
-    """Compte existant (étudiant ou personnel) : lui donne cette empreinte.
-    Renvoie l'ancienne position à effacer du capteur (ou None)."""
+def finir_enrolement(db, d, modele):
+    """La borne a enregistré une empreinte (modèle UPEK) pour la cible de la demande.
+    Lui donne une lettre si elle n'en a pas encore. Renvoie (statut, message)."""
     if d["etudiant_id"] is not None:
         table, ident = "etudiant", d["etudiant_id"]
     elif d["utilisateur_id"] is not None:
         table, ident = "utilisateur", d["utilisateur_id"]
     else:
-        return None   # nouvel étudiant : le site enregistre la position avec le formulaire
-    r = db.execute(f"SELECT empreinte_id FROM {table} WHERE id = ?", (ident,)).fetchone()
+        terminer(db, d, "echec", "Demande sans personne à enregistrer.")
+        return "echec", "Demande sans personne à enregistrer."
+    r = db.execute(f"SELECT lettre FROM {table} WHERE id = ?", (ident,)).fetchone()
     if r is None:
-        return None
-    db.execute(f"UPDATE {table} SET empreinte_id = ? WHERE id = ?", (position, ident))
-    db.commit()
-    return r[0] if r[0] is not None and r[0] != position else None
+        terminer(db, d, "echec", "Personne introuvable.")
+        return "echec", "Personne introuvable."
+    try:
+        lettre = r[0] or nouvelle_lettre(db)
+    except PlusDeLettre as err:
+        terminer(db, d, "echec", str(err))
+        return "echec", str(err)
+    db.execute(f"UPDATE {table} SET modele = ?, modele_le = ?, lettre = ? WHERE id = ?",
+               (modele, maintenant().isoformat(), lettre, ident))
+    message = f"Empreinte enregistrée pour la lettre {lettre.upper()}."
+    terminer(db, d, "ok", message)
+    return "ok", message
 
 
-def finir_enrolement(db, d, position, deja):
-    """La borne a lu (deja=True) ou enregistré (deja=False) une empreinte à cette position.
-    Renvoie (statut, message, position à effacer du capteur ou None)."""
-    if deja:
-        type_, ligne = proprietaire(db, position)
-        if type_ is not None and not est_la_cible(d, type_, ligne):
-            message = f"Ce doigt est déjà enregistré pour {libelle(type_, ligne)} (position {position})."
-            terminer(db, d, "echec", message)
-            return "echec", message, None
-        message = f"Empreinte déjà présente dans le capteur : position {position} réutilisée."
-    else:
-        if position in positions_prises(db):   # la base a changé pendant l'enregistrement
-            message = "Cette position vient d'être prise : recommence."
-            terminer(db, d, "echec", message)
-            return "echec", message, position
-        message = f"Empreinte enregistrée (position {position})."
-    effacer = associer(db, d, position)
-    terminer(db, d, "ok", message, position=position)
-    return "ok", message, effacer
-
-
-def finir_connexion(db, d, position):
-    """Hors cours : la borne a lu un doigt pour une connexion au site."""
-    type_, ligne = proprietaire(db, position)
-    if type_ is None:
-        message = "Empreinte inconnue : réessaie ou connecte-toi avec ton mot de passe."
-        terminer(db, d, "echec", message)
-        return "echec", message
-    compte = compte_de(db, type_, ligne)
-    if compte is None:
-        message = "Empreinte reconnue, mais tu n'as pas encore de compte : demande à l'administration."
-        terminer(db, d, "echec", message)
-        return "echec", message
-    if d["identifiant"] and compte["identifiant"] != d["identifiant"]:
-        message = "Cette empreinte ne correspond pas à cet identifiant."
+def finir_connexion(db, d, correspond):
+    """La borne a vérifié le doigt de la personne qui veut se connecter au site."""
+    compte = db.execute("SELECT * FROM utilisateur WHERE identifiant = ?", (d["identifiant"],)).fetchone()
+    if compte is None or not correspond:
+        message = "L'empreinte ne correspond pas : réessaie ou connecte-toi avec ton mot de passe."
         terminer(db, d, "echec", message)
         return "echec", message
     terminer(db, d, "ok", "Empreinte reconnue.", resultat_utilisateur_id=compte["id"])

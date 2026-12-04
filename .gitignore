@@ -6,3 +6,5 @@ presences.db
 borne.env
 file_attente.json
 *.csv
+.db_mariadb
+presences.db*

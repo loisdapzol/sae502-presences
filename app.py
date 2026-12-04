@@ -1,16 +1,16 @@
 """Plateforme de présences SAÉ 502 — accès administration et étudiants.
 
-Utilise la même base SQLite (presences.db) que pointage.py.
+Base MariaDB (basedb.py, paramètres dans .db_mariadb).
 Lancement : flask --app app run --host 0.0.0.0 --port 5000
 """
 import csv
 import io
 import os
 import re
+import base64
 import secrets
 import time
 import unicodedata
-import sqlite3
 import zlib
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -20,6 +20,7 @@ from flask import (Flask, Response, abort, flash, g, jsonify, redirect, render_t
 from markupsafe import Markup, escape
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import basedb
 import logique
 
 try:
@@ -30,7 +31,6 @@ except Exception:  # pas de base de fuseaux : La Réunion = UTC+4 toute l'année
     FUSEAU = timezone(timedelta(hours=4))
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("PRESENCES_DB", os.path.join(BASE, "presences.db"))
 STATUTS = ["present", "retard", "absent", "justifie"]
 LIBELLES = {
     "present": ("Présent", "ok"),
@@ -81,153 +81,138 @@ app.config.update(
 )
 
 
-# ---------------------------------------------------------------- base de données
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS etudiant (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  nom TEXT NOT NULL,
-  prenom TEXT NOT NULL,
+# ---------------------------------------------------------------- base de données (MariaDB)
+# Dates et heures en texte ISO (AAAA-MM-JJTHH:MM:SS) : elles se comparent et se trient comme du texte.
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS etudiant (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  nom VARCHAR(100) NOT NULL,
+  prenom VARCHAR(100) NOT NULL,
+  groupe VARCHAR(100),
+  lettre CHAR(1) UNIQUE,           -- tapée sur la borne avant de glisser le doigt (a, b, c…)
+  modele MEDIUMBLOB,               -- empreinte UPEK (modèle opaque du lecteur IBM, vérifié par sa puce)
+  modele_le VARCHAR(19)
+)""",
+    """CREATE TABLE IF NOT EXISTS seance (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  salle VARCHAR(191) NOT NULL,
+  debut VARCHAR(32) NOT NULL,
+  fin VARCHAR(32) NOT NULL,
   groupe TEXT,
-  empreinte_id INTEGER UNIQUE NOT NULL
-);
-CREATE TABLE IF NOT EXISTS seance (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  salle TEXT NOT NULL,
-  debut TEXT NOT NULL,
-  fin TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS pointage (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  etudiant_id INTEGER NOT NULL REFERENCES etudiant(id),
-  seance_id INTEGER REFERENCES seance(id),
-  salle TEXT NOT NULL,
-  horodatage TEXT NOT NULL,
-  statut TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS utilisateur (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  identifiant TEXT UNIQUE NOT NULL,
-  mot_de_passe TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('admin', 'enseignant', 'etudiant')),
-  etudiant_id INTEGER UNIQUE REFERENCES etudiant(id)
-);
-CREATE TABLE IF NOT EXISTS journal (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  horodatage TEXT NOT NULL,
-  utilisateur TEXT NOT NULL,
-  action TEXT NOT NULL,
+  intitule VARCHAR(191),
+  enseignant TEXT,
+  uid_ade VARCHAR(191) UNIQUE,
+  INDEX idx_seance_debut (debut)
+)""",
+    """CREATE TABLE IF NOT EXISTS utilisateur (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  identifiant VARCHAR(100) NOT NULL UNIQUE,
+  mot_de_passe VARCHAR(255) NOT NULL,
+  role VARCHAR(20) NOT NULL CHECK (role IN ('admin', 'enseignant', 'etudiant')),
+  etudiant_id INT UNIQUE,
+  seuil_retard INT,
+  enseignant_ade VARCHAR(191),
+  mdp_provisoire TINYINT NOT NULL DEFAULT 0,
+  lettre CHAR(1) UNIQUE,
+  modele MEDIUMBLOB,
+  modele_le VARCHAR(19),
+  FOREIGN KEY (etudiant_id) REFERENCES etudiant(id)
+)""",
+    """CREATE TABLE IF NOT EXISTS pointage (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  etudiant_id INT NOT NULL,
+  seance_id INT,
+  salle VARCHAR(191) NOT NULL,
+  horodatage VARCHAR(32) NOT NULL,
+  statut VARCHAR(20) NOT NULL,
+  motif TEXT,
+  corrige_par VARCHAR(100),
+  FOREIGN KEY (etudiant_id) REFERENCES etudiant(id),
+  FOREIGN KEY (seance_id) REFERENCES seance(id)
+)""",
+    """CREATE TABLE IF NOT EXISTS journal (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  horodatage VARCHAR(32) NOT NULL,
+  utilisateur VARCHAR(100) NOT NULL,
+  action VARCHAR(100) NOT NULL,
   detail TEXT
-);
-CREATE TABLE IF NOT EXISTS groupe (
-  nom TEXT PRIMARY KEY,
-  parent TEXT REFERENCES groupe(nom)
-);
-CREATE TABLE IF NOT EXISTS appel (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  seance_id INTEGER NOT NULL REFERENCES seance(id),
-  ouvert_par TEXT NOT NULL,
-  ouvert_le TEXT NOT NULL,
-  ferme_le TEXT,
-  ferme_par TEXT,
-  actif INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS lecteur_etat (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  maj TEXT NOT NULL,
-  connecte INTEGER NOT NULL,
-  message TEXT
-);
-CREATE TABLE IF NOT EXISTS lecteur_demande (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  type TEXT NOT NULL CHECK (type IN ('enrolement', 'connexion')),
-  cree_le TEXT NOT NULL,
-  etudiant_id INTEGER,            -- enrôlement : étudiant à (ré)associer, NULL pour un nouvel étudiant
-  statut TEXT NOT NULL DEFAULT 'attente',  -- attente, en_cours, ok, echec, annule, expire, utilise
+)""",
+    """CREATE TABLE IF NOT EXISTS groupe (
+  nom VARCHAR(100) PRIMARY KEY,
+  parent VARCHAR(100),
+  FOREIGN KEY (parent) REFERENCES groupe(nom)
+)""",
+    """CREATE TABLE IF NOT EXISTS appel (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  seance_id INT NOT NULL,
+  ouvert_par VARCHAR(100) NOT NULL,
+  ouvert_le VARCHAR(32) NOT NULL,
+  ferme_le VARCHAR(32),
+  ferme_par VARCHAR(100),
+  actif TINYINT NOT NULL DEFAULT 1,
+  FOREIGN KEY (seance_id) REFERENCES seance(id)
+)""",
+    """CREATE TABLE IF NOT EXISTS lecteur_etat (
+  id INT PRIMARY KEY CHECK (id = 1),
+  maj VARCHAR(32) NOT NULL,
+  connecte TINYINT NOT NULL,
+  message TEXT,
+  adresse VARCHAR(64),
+  en_attente INT,
+  empreinte TINYINT NOT NULL DEFAULT 0   -- un lecteur d'empreintes est branché sur la borne
+)""",
+    """CREATE TABLE IF NOT EXISTS lecteur_demande (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  type VARCHAR(20) NOT NULL CHECK (type IN ('enrolement', 'connexion')),
+  cree_le VARCHAR(32) NOT NULL,
+  etudiant_id INT,                -- enrôlement : étudiant dont on enregistre l'empreinte
+  utilisateur_id INT,             -- enrôlement : compte du personnel
+  identifiant VARCHAR(100),       -- connexion : compte qui veut se connecter
+  statut VARCHAR(20) NOT NULL DEFAULT 'attente',  -- attente, en_cours, ok, echec, annule, expire, utilise
   etape TEXT,                     -- message affiché sur la page
-  position INTEGER,               -- enrôlement : position de l'empreinte dans le capteur
-  resultat_etudiant_id INTEGER,   -- (ancienne version, plus utilisé)
-  termine_le TEXT
-);
-CREATE TABLE IF NOT EXISTS controle (       -- contrôles aléatoires des cours en autonomie
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  seance_id INTEGER NOT NULL REFERENCES seance(id),
-  debut TEXT NOT NULL,
-  fin TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS controle_pointage (
-  controle_id INTEGER NOT NULL REFERENCES controle(id),
-  etudiant_id INTEGER NOT NULL REFERENCES etudiant(id),
-  horodatage TEXT NOT NULL,
-  PRIMARY KEY (controle_id, etudiant_id)
-);
-CREATE TABLE IF NOT EXISTS lecteur_evenement (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  horodatage TEXT NOT NULL,
-  seance_id INTEGER,
-  etudiant_id INTEGER,
-  type TEXT NOT NULL,
+  resultat_utilisateur_id INT,
+  termine_le VARCHAR(32)
+)""",
+    """CREATE TABLE IF NOT EXISTS controle (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  seance_id INT NOT NULL,
+  debut VARCHAR(32) NOT NULL,
+  fin VARCHAR(32) NOT NULL,
+  FOREIGN KEY (seance_id) REFERENCES seance(id)
+)""",
+    """CREATE TABLE IF NOT EXISTS controle_pointage (
+  controle_id INT NOT NULL,
+  etudiant_id INT NOT NULL,
+  horodatage VARCHAR(32) NOT NULL,
+  PRIMARY KEY (controle_id, etudiant_id),
+  FOREIGN KEY (controle_id) REFERENCES controle(id),
+  FOREIGN KEY (etudiant_id) REFERENCES etudiant(id)
+)""",
+    """CREATE TABLE IF NOT EXISTS lecteur_evenement (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  horodatage VARCHAR(32) NOT NULL,
+  seance_id INT,
+  etudiant_id INT,
+  type VARCHAR(20) NOT NULL,
   message TEXT NOT NULL
-);
-"""
-
-MIGRATION_UTILISATEUR = """
-CREATE TABLE utilisateur_v2 (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  identifiant TEXT UNIQUE NOT NULL,
-  mot_de_passe TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('admin', 'enseignant', 'etudiant')),
-  etudiant_id INTEGER UNIQUE REFERENCES etudiant(id)
-);
-INSERT INTO utilisateur_v2 (id, identifiant, mot_de_passe, role, etudiant_id)
-  SELECT id, identifiant, mot_de_passe, role, etudiant_id FROM utilisateur;
-DROP TABLE utilisateur;
-ALTER TABLE utilisateur_v2 RENAME TO utilisateur;
-"""
-
-
-def colonnes(conn, table):
-    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+)""",
+]
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")  # plusieurs requêtes (pages, borne) écrivent en même temps
-    conn.executescript(SCHEMA)
-    ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'utilisateur'").fetchone()[0]
-    if "enseignant" not in ddl:  # ancienne base : on ajoute le rôle enseignant
-        conn.executescript("BEGIN;" + MIGRATION_UTILISATEUR + "COMMIT;")
-    for col in ("groupe", "intitule", "enseignant", "uid_ade"):
-        if col not in colonnes(conn, "seance"):
-            conn.execute(f"ALTER TABLE seance ADD COLUMN {col} TEXT")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_seance_uid ON seance(uid_ade)")
-    for col, typ in (("empreinte_id", "INTEGER"), ("seuil_retard", "INTEGER")):
-        if col not in colonnes(conn, "utilisateur"):
-            conn.execute(f"ALTER TABLE utilisateur ADD COLUMN {col} {typ}")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_utilisateur_empreinte ON utilisateur(empreinte_id)")
-    for col, typ in (("utilisateur_id", "INTEGER"), ("identifiant", "TEXT"), ("resultat_utilisateur_id", "INTEGER")):
-        if col not in colonnes(conn, "lecteur_demande"):
-            conn.execute(f"ALTER TABLE lecteur_demande ADD COLUMN {col} {typ}")
-    for col, typ in (("adresse", "TEXT"), ("en_attente", "INTEGER")):
-        if col not in colonnes(conn, "lecteur_etat"):
-            conn.execute(f"ALTER TABLE lecteur_etat ADD COLUMN {col} {typ}")
-    if "enseignant_ade" not in colonnes(conn, "utilisateur"):
-        conn.execute("ALTER TABLE utilisateur ADD COLUMN enseignant_ade TEXT")   # nom tel qu'écrit dans ADE
-    if "mdp_provisoire" not in colonnes(conn, "utilisateur"):
-        conn.execute("ALTER TABLE utilisateur ADD COLUMN mdp_provisoire INTEGER NOT NULL DEFAULT 0")
-    for col in ("motif", "corrige_par"):
-        if col not in colonnes(conn, "pointage"):
-            conn.execute(f"ALTER TABLE pointage ADD COLUMN {col} TEXT")
+    conn = basedb.connecter()
+    for ordre in SCHEMA:
+        conn.execute(ordre)
     if conn.execute("SELECT COUNT(*) FROM groupe").fetchone()[0] == 0:
-        conn.executemany("INSERT INTO groupe (nom, parent) VALUES (?, ?)", GROUPES_DEFAUT)
+        for nom, parent in GROUPES_DEFAUT:   # dans l'ordre : le parent existe avant ses enfants
+            conn.execute("INSERT INTO groupe (nom, parent) VALUES (?, ?)", (nom, parent))
     conn.commit()
     conn.close()
 
 
 def db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH, timeout=10)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        g.db = basedb.connecter()
     return g.db
 
 
@@ -521,7 +506,7 @@ def lire_date(valeur):
 def conflit_salle(salle, debut, fin, exclure=None):
     """Renvoie le cours qui occupe déjà la salle sur ce créneau, s'il y en a un."""
     return db().execute(
-        "SELECT * FROM seance WHERE salle = ? AND id IS NOT ? AND debut < ? AND fin > ? LIMIT 1",
+        "SELECT * FROM seance WHERE salle = ? AND NOT (id <=> ?) AND debut < ? AND fin > ? LIMIT 1",
         (salle, exclure, fin.isoformat(), debut.isoformat())).fetchone()
 
 
@@ -683,26 +668,24 @@ def admin_etudiants():
         f = request.form
         nom, prenom = f.get("nom", "").strip(), f.get("prenom", "").strip()
         groupe = f.get("groupe", "").strip() or None
-        try:
-            position = int(f.get("empreinte_id", ""))
-        except ValueError:
-            position = None
-        if not nom or not prenom or position is None:
-            flash("Nom, prénom et position d'empreinte sont obligatoires.", "ko")
+        if not nom or not prenom:
+            flash("Nom et prénom sont obligatoires.", "ko")
             return redirect(url_for("admin_etudiants"))
         try:
-            db().execute("INSERT INTO etudiant (nom, prenom, groupe, empreinte_id) VALUES (?,?,?,?)",
-                         (nom, prenom, groupe, position))
-        except sqlite3.IntegrityError:
-            flash(f"La position {position} est déjà liée à un étudiant.", "ko")
+            lettre = logique.nouvelle_lettre(db())
+        except logique.PlusDeLettre as err:
+            flash(str(err), "ko")
             return redirect(url_for("admin_etudiants"))
-        journaliser("ajout_etudiant", f"{prenom} {nom} (position {position}, {groupe or 'sans groupe'})")
+        db().execute("INSERT INTO etudiant (nom, prenom, groupe, lettre) VALUES (?,?,?,?)",
+                     (nom[:100], prenom[:100], groupe, lettre))
+        journaliser("ajout_etudiant", f"{prenom} {nom} ({groupe or 'sans groupe'}, lettre {lettre.upper()})")
         db().commit()
-        flash(f"{prenom} {nom} ajouté. Crée-lui un compte dans la liste.", "ok")
+        flash(f"{prenom} {nom} ajouté, lettre {lettre.upper()}. Enregistre son empreinte puis crée-lui un compte.", "ok")
         return redirect(url_for("admin_etudiants"))
 
     etudiants = db().execute(
-        "SELECT e.*, u.identifiant FROM etudiant e "
+        "SELECT e.id, e.nom, e.prenom, e.groupe, e.lettre, e.modele_le, (e.modele IS NOT NULL) AS a_modele, "
+        "u.identifiant FROM etudiant e "
         "LEFT JOIN utilisateur u ON u.etudiant_id = e.id ORDER BY e.nom, e.prenom").fetchall()
     return render_template("admin_etudiants.html", etudiants=etudiants, groupes=liste_groupes())
 
@@ -719,6 +702,30 @@ def admin_groupe_etudiant(eid):
     db().commit()
     flash(f"{e['prenom']} {e['nom']} est maintenant dans le groupe {groupe or '—'}.", "ok")
     return redirect(url_for("admin_etudiants"))
+
+
+@app.route("/admin/lettre", methods=["POST"])
+@connexion_requise("admin")
+def admin_nouvelle_lettre():
+    """Donne une autre lettre (la première libre) à un étudiant (etudiant_id) ou à un compte du personnel."""
+    f = request.form
+    if f.get("etudiant_id"):
+        table, ident, retour = "etudiant", f.get("etudiant_id"), "admin_etudiants"
+    else:
+        table, ident, retour = "utilisateur", f.get("utilisateur_id"), "admin_comptes"
+    ligne = db().execute(f"SELECT lettre FROM {table} WHERE id = ?", (ident,)).fetchone()
+    if ligne is None:
+        abort(404)
+    try:
+        lettre = logique.nouvelle_lettre(db(), sauf=ligne["lettre"])
+    except logique.PlusDeLettre as err:
+        flash(str(err), "ko")
+        return redirect(url_for(retour))
+    db().execute(f"UPDATE {table} SET lettre = ? WHERE id = ?", (lettre, ident))
+    journaliser("nouvelle_lettre", f"{table} {ident} : {(ligne['lettre'] or '—').upper()} → {lettre.upper()}")
+    db().commit()
+    flash(f"Nouvelle lettre : {lettre.upper()}", "ok")
+    return redirect(url_for(retour))
 
 
 @app.route("/admin/etudiants/<int:eid>/compte", methods=["POST"])
@@ -745,7 +752,7 @@ def admin_compte(eid):
         try:
             db().execute("INSERT INTO utilisateur (identifiant, mot_de_passe, role, etudiant_id) "
                          "VALUES (?,?, 'etudiant', ?)", (ident, generate_password_hash(mdp), eid))
-        except sqlite3.IntegrityError:
+        except basedb.IntegrityError:
             flash(f"L'identifiant {ident} est déjà pris.", "ko")
             return redirect(url_for("admin_etudiants"))
         journaliser("creation_compte_etudiant", f"{ident} → {e['prenom']} {e['nom']}")
@@ -768,7 +775,7 @@ def admin_groupes():
             return redirect(url_for("admin_groupes"))
         existe = nom in parents()
         db().execute("INSERT INTO groupe (nom, parent) VALUES (?, ?) "
-                     "ON CONFLICT(nom) DO UPDATE SET parent = excluded.parent", (nom, parent))
+                     "ON DUPLICATE KEY UPDATE parent = VALUES(parent)", (nom, parent))
         journaliser("groupe", f"{nom} → dans {parent or 'aucun'}")
         db().commit()
         flash(f"Groupe {nom} {'modifié' if existe else 'ajouté'}.", "ok")
@@ -1003,10 +1010,12 @@ def admin_comptes():
                 journaliser("creation_compte", f"{ident} ({role})")
                 db().commit()
                 flash(f"Compte {ident} ({role}) créé.", "ok")
-            except sqlite3.IntegrityError:
+            except basedb.IntegrityError:
                 flash(f"L'identifiant {ident} est déjà pris.", "ko")
         return redirect(url_for("admin_comptes"))
-    comptes = db().execute("SELECT * FROM utilisateur WHERE role != 'etudiant' ORDER BY role, identifiant").fetchall()
+    comptes = db().execute("SELECT id, identifiant, role, enseignant_ade, mdp_provisoire, lettre, modele_le, "
+                           "(modele IS NOT NULL) AS a_modele FROM utilisateur WHERE role != 'etudiant' "
+                           "ORDER BY role, identifiant").fetchall()
     return render_template("admin_comptes.html", comptes=comptes, edt=enseignants_edt_et_comptes(),
                            mdp_defaut=MDP_DEFAUT_ENSEIGNANT)
 
@@ -1121,11 +1130,12 @@ def appels_actifs():
 def etat_lecteur():
     lec = db().execute("SELECT * FROM lecteur_etat WHERE id = 1").fetchone()
     if lec is None:
-        return {"en_ligne": False, "connecte": False, "maj": None, "adresse": None, "en_attente": 0,
+        return {"en_ligne": False, "connecte": False, "empreinte": False, "maj": None, "adresse": None, "en_attente": 0,
                 "message": "La borne d'empreintes ne s'est encore jamais connectée au serveur."}
     age = (maintenant() - datetime.fromisoformat(lec["maj"])).total_seconds()
     en_ligne = age < LECTEUR_HORS_LIGNE
-    return {"en_ligne": en_ligne, "connecte": en_ligne and bool(lec["connecte"]), "maj": lec["maj"],
+    return {"en_ligne": en_ligne, "connecte": en_ligne and bool(lec["connecte"]),
+            "empreinte": en_ligne and bool(lec["empreinte"]), "maj": lec["maj"],
             "adresse": lec["adresse"], "en_attente": lec["en_attente"] or 0,
             "message": lec["message"] if en_ligne else
             f"La borne ne répond plus (dernier contact à {fmt_heure(lec['maj'])})."}
@@ -1246,17 +1256,15 @@ def expirer_demandes():
 
 def creer_demande(type_, etudiant_id=None, utilisateur_id=None, identifiant=None):
     """Renvoie (id, None) ou (None, message d'erreur).
-    Pendant un appel : pas d'enregistrement d'empreinte, et la connexion demande l'identifiant
-    (le doigt ne connecte que la personne qui l'a écrit, et compte quand même pour le pointage)."""
+    Le lecteur IBM ne sait que vérifier un doigt contre UN modèle : la connexion demande donc l'identifiant.
+    La borne ne prend la demande que lorsque personne n'est en train de pointer (synchro « occupe »)."""
     fermer_appels_expires()
     expirer_demandes()
-    if not etat_lecteur()["connecte"]:
-        return None, "Le lecteur d'empreintes n'est pas connecté au Pi."
-    if appels_actifs():
-        if type_ == "enrolement":
-            return None, "Un appel est en cours : le lecteur sert au pointage, réessaie après le cours."
-        if not identifiant:
-            return None, "Un cours est en cours : écris d'abord ton identifiant, puis clique sur le bouton."
+    if type_ == "connexion" and not identifiant:
+        return None, "Écris d'abord ton identifiant, puis clique sur le bouton."
+    if not etat_lecteur()["empreinte"]:
+        return None, ("La borne n'a pas de lecteur d'empreintes pour l'instant : pointage par lettre seule, "
+                      "connexion par mot de passe.")
     if db().execute("SELECT 1 FROM lecteur_demande WHERE statut IN ('attente', 'en_cours')").fetchone():
         return None, "Le lecteur est déjà occupé, réessaie dans quelques secondes."
     cur = db().execute("INSERT INTO lecteur_demande (type, cree_le, etudiant_id, utilisateur_id, identifiant, etape) "
@@ -1267,7 +1275,7 @@ def creer_demande(type_, etudiant_id=None, utilisateur_id=None, identifiant=None
 
 
 def demande_json(d):
-    return {"id": d["id"], "statut": d["statut"], "etape": d["etape"], "position": d["position"]}
+    return {"id": d["id"], "statut": d["statut"], "etape": d["etape"]}
 
 
 def annuler_demande(did):
@@ -1281,6 +1289,8 @@ def annuler_demande(did):
 def api_empreinte_creer():
     data = request.get_json(silent=True) or {}
     eid, uid = data.get("etudiant_id"), data.get("utilisateur_id")
+    if eid is None and uid is None:
+        return erreur_json("Choisis l'étudiant ou le compte dont on enregistre l'empreinte.")
     if eid is not None and db().execute("SELECT 1 FROM etudiant WHERE id = ?", (eid,)).fetchone() is None:
         return erreur_json("Étudiant introuvable.", 404)
     if uid is not None and db().execute("SELECT 1 FROM utilisateur WHERE id = ? AND role != 'etudiant'",
@@ -1289,7 +1299,7 @@ def api_empreinte_creer():
     did, erreur = creer_demande("enrolement", etudiant_id=eid, utilisateur_id=uid if eid is None else None)
     if erreur:
         return erreur_json(erreur, 409)
-    cible = f"étudiant {eid}" if eid else (f"compte {uid}" if uid else "nouvel étudiant")
+    cible = f"étudiant {eid}" if eid else f"compte {uid}"
     journaliser("enrolement_empreinte", f"demande {did}, {cible}")
     db().commit()
     return jsonify(id=did)
@@ -1386,10 +1396,13 @@ def login_empreinte_annuler(did):
 
 
 # ---------------------------------------------------------------- API de la borne d'empreintes
-# La borne (2e Raspberry Pi, borne.py) n'a que le capteur. Toutes les secondes elle appelle
-# /api/lecteur/synchro ; quand un doigt est posé, elle envoie sa position à /api/lecteur/lecture.
+# La borne (2e Raspberry Pi, borne.py) a le lecteur IBM, un écran et un clavier. Toutes les secondes elle
+# appelle /api/lecteur/synchro. Pour pointer, l'étudiant tape sa lettre : la borne demande son empreinte
+# à /api/lecteur/identite, la fait vérifier par le lecteur, puis envoie le résultat à /api/lecteur/lecture.
 # Elle s'authentifie avec la clé de .cle_lecteur dans l'en-tête X-Cle-Lecteur. Documentation : README.
 _derniere_gestion = [0.0]
+ECHECS_BORNE = {"nb": 0, "jusqua": 0.0}   # lettres inconnues ou doigts refusés à la suite : pause anti-essais
+ECHECS_MAX, ECHECS_PAUSE = 5, 30
 
 
 def cle_borne_requise(vue):
@@ -1406,10 +1419,13 @@ def donnees_borne():
     return request.get_json(silent=True) or {}
 
 
+def modele_b64(ligne):
+    return base64.b64encode(ligne["modele"]).decode() if ligne is not None and ligne["modele"] else None
+
+
 def demande_pour_borne():
-    """Prochaine demande qui a besoin du capteur, marquée « en cours ». Pendant un cours, une connexion
-    n'a pas besoin du capteur en exclusivité : elle attend le doigt de cette personne (logique.connecter_si_attendu)."""
-    appel = bool(appels_actifs())
+    """Prochaine demande qui a besoin du lecteur, marquée « en cours », avec ce qu'il faut à la borne :
+    le nom de la personne, et pour une connexion le modèle d'empreinte à vérifier."""
     while True:
         d = db().execute("SELECT * FROM lecteur_demande WHERE statut = 'attente' ORDER BY id LIMIT 1").fetchone()
         if d is None:
@@ -1418,34 +1434,45 @@ def demande_pour_borne():
                             (d["id"],)).rowcount:
             continue
         db().commit()
-        if d["type"] == "connexion" and appel:
-            if d["identifiant"]:
-                db().execute("UPDATE lecteur_demande SET etape = 'Pose ton doigt sur le lecteur' WHERE id = ?", (d["id"],))
-                db().commit()
+        if d["type"] == "enrolement":
+            if d["etudiant_id"] is not None:
+                ligne = db().execute("SELECT * FROM etudiant WHERE id = ?", (d["etudiant_id"],)).fetchone()
+                nom = logique.libelle("etudiant", ligne) if ligne else None
             else:
-                logique.terminer(db(), d, "echec", "Un cours est en cours : écris ton identifiant, puis réessaie.")
+                ligne = db().execute("SELECT * FROM utilisateur WHERE id = ?", (d["utilisateur_id"],)).fetchone()
+                nom = logique.libelle("personnel", ligne) if ligne else None
+            if nom is None:
+                logique.terminer(db(), d, "echec", "Personne introuvable.")
+                continue
+            return {"id": d["id"], "type": "enrolement", "nom": nom}
+        compte = db().execute("SELECT * FROM utilisateur WHERE identifiant = ?", (d["identifiant"],)).fetchone()
+        type_, ligne = logique.identite_du_compte(db(), compte)
+        modele = modele_b64(ligne)
+        if modele is None:
+            logique.terminer(db(), d, "echec", "Pas d'empreinte enregistrée pour cet identifiant : "
+                                               "connecte-toi avec ton mot de passe.")
             continue
-        return {"id": d["id"], "type": d["type"], "identifiant": d["identifiant"],
-                "positions_prises": logique.positions_prises(db())}
+        return {"id": d["id"], "type": "connexion", "identifiant": d["identifiant"],
+                "nom": logique.libelle(type_, ligne), "modele": modele}
 
 
 @app.route("/api/lecteur/synchro", methods=["POST"])
 @cle_borne_requise
 def api_borne_synchro():
-    """Battement de cœur de la borne : elle dit si son capteur marche, le serveur répond s'il y a
-    un appel en cours (lire les doigts) et lui passe la prochaine demande d'empreinte."""
+    """Battement de cœur de la borne : elle dit si son lecteur marche, le serveur répond s'il y a
+    un appel en cours et lui passe la prochaine demande d'empreinte."""
     data = donnees_borne()
-    connecte = bool(data.get("capteur"))
+    connecte = bool(data.get("capteur"))        # borne prête à pointer
+    empreinte = bool(data.get("empreinte"))     # lecteur d'empreintes branché
     if time.monotonic() - _derniere_gestion[0] > 5:
         _derniere_gestion[0] = time.monotonic()
         fermer_appels_expires()
     expirer_demandes()
-    logique.expirer_connexions(db())
     actifs = appels_actifs()
-    demande = demande_pour_borne() if connecte else None
+    demande = demande_pour_borne() if empreinte and not data.get("occupe") else None
     now = maintenant()
     if not connecte:
-        message = str(data.get("message") or "Capteur non détecté sur la borne.")[:200]
+        message = str(data.get("message") or "Borne pas prête.")[:200]
     elif demande:
         message = "Enregistrement d'empreinte en cours" if demande["type"] == "enrolement" else "Connexion par empreinte en cours"
     elif actifs:
@@ -1453,30 +1480,72 @@ def api_borne_synchro():
         message = ("Contrôle de présence en cours : " if en_controle else "Appel en cours : ") + \
             ", ".join(f"{a['intitule'] or 'cours'} ({a['salle']})" for a in actifs)
     else:
-        message = "Borne prête, en attente du prochain cours"
-    db().execute("INSERT INTO lecteur_etat (id, maj, connecte, message, adresse, en_attente) VALUES (1, ?, ?, ?, ?, ?) "
-                 "ON CONFLICT(id) DO UPDATE SET maj = excluded.maj, connecte = excluded.connecte, "
-                 "message = excluded.message, adresse = excluded.adresse, en_attente = excluded.en_attente",
-                 (now.isoformat(), int(connecte), message, request.remote_addr, int(data.get("en_attente") or 0)))
+        message = "Borne prête, en attente du prochain cours" + ("" if empreinte else " (sans lecteur d'empreintes : lettre seule)")
+    db().execute("INSERT INTO lecteur_etat (id, maj, connecte, message, adresse, en_attente, empreinte) "
+                 "VALUES (1, ?, ?, ?, ?, ?, ?) "
+                 "ON DUPLICATE KEY UPDATE maj = VALUES(maj), connecte = VALUES(connecte), message = VALUES(message), "
+                 "adresse = VALUES(adresse), en_attente = VALUES(en_attente), empreinte = VALUES(empreinte)",
+                 (now.isoformat(), int(connecte), message, request.remote_addr, int(data.get("en_attente") or 0),
+                  int(empreinte)))
     db().commit()
     return jsonify(appel_en_cours=bool(actifs), message=message, demande=demande, heure=now.isoformat())
+
+
+def borne_bloquee():
+    return time.monotonic() < ECHECS_BORNE["jusqua"]
+
+
+def noter_essai(reussi):
+    """Compte les échecs à la suite (lettre inconnue, doigt refusé) : au 5e, la borne refuse tout pendant 30 s."""
+    if reussi:
+        ECHECS_BORNE["nb"] = 0
+        return
+    ECHECS_BORNE["nb"] += 1
+    if ECHECS_BORNE["nb"] >= ECHECS_MAX:
+        ECHECS_BORNE.update(nb=0, jusqua=time.monotonic() + ECHECS_PAUSE)
+
+
+MESSAGE_BLOQUE = f"Trop d'essais ratés : attends {ECHECS_PAUSE} secondes."
+
+
+@app.route("/api/lecteur/identite", methods=["POST"])
+@cle_borne_requise
+def api_borne_identite():
+    """Lettre tapée sur la borne : {"lettre"} → {"ok", "nom", "prenom", "modele" (base64)} ou {"ok": false, "message"}."""
+    if borne_bloquee():
+        return jsonify(ok=False, message=MESSAGE_BLOQUE)
+    type_, ligne = logique.par_lettre(db(), donnees_borne().get("lettre"))
+    if type_ is None:
+        noter_essai(False)
+        return jsonify(ok=False, message="Lettre inconnue.")
+    nom = logique.libelle(type_, ligne)
+    modele = modele_b64(ligne)
+    if modele is None:
+        return jsonify(ok=False, message=f"{nom} : pas encore d'empreinte enregistrée, va voir l'administration.")
+    return jsonify(ok=True, nom=nom, prenom=ligne["prenom"] if type_ == "etudiant" else nom, modele=modele)
 
 
 @app.route("/api/lecteur/lecture", methods=["POST"])
 @cle_borne_requise
 def api_borne_lecture():
-    """Un doigt posé : {"position": n° dans le capteur (-1 si inconnu), "age": secondes depuis la lecture}.
+    """Lettre tapée puis doigt vérifié : {"lettre", "correspond": vrai/faux (absent si la borne n'a pas de lecteur),
+    "age": secondes depuis la lecture}.
     `age` permet de rattraper les pointages gardés par la borne pendant une coupure du serveur."""
     data = donnees_borne()
+    lettre = logique.lettre_valide(data.get("lettre"))
     try:
-        position = int(data.get("position"))
         age = max(0, min(int(data.get("age") or 0), 12 * 3600))
     except (TypeError, ValueError):
-        return erreur_json("Champs position (entier) et age (secondes) attendus.")
+        return erreur_json("Champ age (secondes) attendu.")
+    if lettre is None:
+        return erreur_json("Champ lettre (a à z) attendu.")
+    if age == 0 and borne_bloquee():
+        return jsonify(type="refus", message=MESSAGE_BLOQUE)
     quand = maintenant() - timedelta(seconds=age)
-    if age < 30:
-        logique.connecter_si_attendu(db(), position)
-    type_, message = logique.pointer(db(), position, quand)
+    correspond = data.get("correspond")
+    type_, message = logique.pointer(db(), lettre, None if correspond is None else bool(correspond), quand)
+    if age == 0:
+        noter_essai(type_ not in ("inconnu", "doigt_refuse"))
     return jsonify(type=type_, message=message, horodatage=quand.isoformat())
 
 
@@ -1495,29 +1564,31 @@ def api_borne_etape(did):
 @app.route("/api/lecteur/demande/<int:did>/fin", methods=["POST"])
 @cle_borne_requise
 def api_borne_fin(did):
-    """Fin d'une demande : {"statut": "ok" | "echec" | "expire", "message"?, "position"?, "deja"?}.
-    Réponse pour un enregistrement : {"statut", "message", "effacer": position à effacer du capteur ou null}."""
+    """Fin d'une demande : {"statut": "ok" | "echec" | "expire", "message"?,
+    "modele" (base64, enregistrement) ou "correspond" (vrai/faux, connexion)}."""
     data = donnees_borne()
     d = db().execute("SELECT * FROM lecteur_demande WHERE id = ?", (did,)).fetchone()
     if d is None:
         return erreur_json("Demande introuvable.", 404)
     if d["statut"] != "en_cours":
-        return jsonify(statut=d["statut"], message=d["etape"], effacer=None)
+        return jsonify(statut=d["statut"], message=d["etape"])
     statut = data.get("statut")
     if statut == "ok":
-        try:
-            position = int(data.get("position"))
-        except (TypeError, ValueError):
-            return erreur_json("Champ position (entier) attendu.")
         if d["type"] == "enrolement":
-            statut, message, effacer = logique.finir_enrolement(db(), d, position, bool(data.get("deja")))
-            return jsonify(statut=statut, message=message, effacer=effacer)
-        statut, message = logique.finir_connexion(db(), d, position)
-        return jsonify(statut=statut, message=message, effacer=None)
+            try:
+                modele = base64.b64decode(str(data.get("modele") or ""), validate=True)
+            except ValueError:
+                modele = b""
+            if not 16 <= len(modele) <= 64 * 1024:
+                return erreur_json("Champ modele (base64) attendu.")
+            statut, message = logique.finir_enrolement(db(), d, modele)
+        else:
+            statut, message = logique.finir_connexion(db(), d, bool(data.get("correspond")))
+        return jsonify(statut=statut, message=message)
     message = str(data.get("message") or ("Temps écoulé : aucun doigt détecté." if statut == "expire"
                                           else "Erreur de la borne, réessaie."))[:200]
     logique.terminer(db(), d, "expire" if statut == "expire" else "echec", message)
-    return jsonify(statut=statut, message=message, effacer=None)
+    return jsonify(statut=statut, message=message)
 
 
 @app.route("/admin/borne", methods=["GET", "POST"])
@@ -1557,7 +1628,13 @@ def controle_pour_etudiant():
     return None
 
 
-app.jinja_env.globals.update(controle_pour_etudiant=controle_pour_etudiant, est_autonomie=est_autonomie)
+def lecteur_empreinte():
+    """Un lecteur d'empreintes est branché sur la borne : on affiche les boutons « Empreinte »."""
+    return etat_lecteur()["empreinte"]
+
+
+app.jinja_env.globals.update(controle_pour_etudiant=controle_pour_etudiant, est_autonomie=est_autonomie,
+                             lecteur_empreinte=lecteur_empreinte)
 
 
 def etudiant_connecte():

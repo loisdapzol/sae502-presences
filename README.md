@@ -4,42 +4,65 @@ Contrôle des présences par empreinte digitale pour l'IUT de La Réunion, sur *
 
 | Pi | Adresse | Rôle | Service |
 | --- | --- | --- | --- |
-| Serveur | 192.168.41.10 | Site web (Flask), base SQLite, toute la logique, API de la borne | `presences-web` |
-| Borne | 192.168.41.11 | Capteur d'empreintes ; envoie chaque doigt posé au serveur | `presences-borne` |
+| Serveur | 192.168.41.10 | Site web (Flask), base **MariaDB**, toute la logique, API de la borne | `presences-web` |
+| Borne | 192.168.41.11 | Lecteur d'empreintes IBM + écran + clavier : l'étudiant tape **sa lettre** puis glisse son doigt | `presences-borne` |
 
-La borne ne garde aucune donnée sur les étudiants : elle ne connaît que les numéros d'empreinte
-de son capteur. Tout se pilote depuis le navigateur.
+La borne ne garde aucune donnée sur les étudiants. Tout se pilote depuis le navigateur.
+
+### Une lettre, puis le doigt
+
+Le capteur d'empreintes série d'origine est tombé en panne. Le lecteur IBM qui le remplace (UPEK TouchStrip,
+USB `0483:2016`) ne sait que **vérifier** un doigt contre une empreinte donnée, pas **retrouver** à qui
+appartient un doigt (voir le compte rendu remis à l'enseignant). D'où le fonctionnement :
+
+1. chaque personne a une **lettre** (a, b, c… : 26 au maximum), donnée par le site et visible dans son espace ;
+2. sur la borne, l'étudiant tape sa lettre : la borne demande au serveur l'empreinte enregistrée pour
+   cette lettre (stockée dans MariaDB) ;
+3. il glisse son doigt sur le lecteur : la puce du lecteur compare le doigt à cette empreinte et répond
+   oui ou non. Oui → présence enregistrée ; non → refusé.
+
+L'empreinte de chacun s'enregistre depuis le site (bouton **Empreinte**, 3 balayages sur la borne).
+Sans lecteur branché (`LECTEUR=aucun` dans `borne.env`), la lettre seule suffit : pratique pour tester.
 
 ## Comment se passe un cours
 
 1. L'appel s'ouvre **tout seul** 10 minutes avant le début de chaque cours (l'enseignant peut aussi
    le démarrer plus tôt depuis **Appel**).
-2. Les étudiants posent leur doigt sur la borne : le pointage est enregistré sur le serveur avec l'heure
+2. Les étudiants tapent leur lettre sur la borne puis glissent leur doigt : le pointage est enregistré sur le serveur avec l'heure
    (présent, ou en retard après le seuil choisi par l'enseignant dans **Appel**, 10 min par défaut),
-   et la page de l'enseignant se met à jour en direct. Si plusieurs cours ont lieu en même temps,
-   chaque étudiant est pointé pour le sien (d'après son groupe).
+   l'écran de la borne affiche le résultat, et la page de l'enseignant se met à jour en direct.
+   Si plusieurs cours ont lieu en même temps, chaque étudiant est pointé pour le sien (d'après son groupe).
 3. L'appel se ferme seul 15 min après la fin du cours (ou plus tôt avec **Terminer l'appel**).
 4. **Cours en autonomie** (sans enseignant dans l'emploi du temps, ou « autonomie » dans l'intitulé) :
    des contrôles de présence sont tirés au hasard pendant le cours (1 par heure, 5 min chacun, jamais
-   dans les 15 premières ni les 10 dernières minutes). Pendant un contrôle, les étudiants reposent
-   leur doigt ; la page de l'appel et l'export CSV indiquent les contrôles validés ou manqués.
-5. **Serveur coupé** : la borne garde les pointages (`file_attente.json`) avec leur heure et les
-   renvoie dès que le serveur répond ; ils sont datés à l'heure où le doigt a été posé.
+   dans les 15 premières ni les 10 dernières minutes). Pendant un contrôle, les étudiants repassent
+   à la borne (lettre + doigt) ; la page de l'appel et l'export CSV indiquent les contrôles validés ou manqués.
+5. **Serveur coupé** : la borne ne peut pas vérifier le doigt (les empreintes sont sur le serveur) ;
+   elle affiche « Serveur injoignable ». (Sans lecteur, elle garde les lettres tapées dans
+   `file_attente.json` et les renvoie avec leur heure dès que le serveur répond.)
 
-Un étudiant qui n'est pas dans un groupe du cours est refusé ; un doigt posé hors appel est ignoré.
+Un étudiant qui n'est pas dans un groupe du cours est refusé ; un passage hors appel est ignoré.
+Après 5 échecs à la suite (lettre inconnue ou doigt refusé), la borne refuse tout pendant 30 secondes.
 
 ## Rôles
 
 - **Administration** : calendrier (glisser-déposer), import ADE (.ics), groupes TP/TD, étudiants
-  (empreinte enregistrée depuis le site avec le bouton **Empreinte**, ou **Refaire** dans la liste),
+  (lettre donnée à l'ajout, bouton **Changer** ; empreinte enregistrée avec le bouton **Empreinte**),
   comptes enseignants, corrections de présence avec motif, export CSV, journal, état de la **Borne**.
-- **Enseignant** : suivre l'appel des cours du jour, choisir sa politique de retard, enregistrer son
-  empreinte (**Mon compte**) pour se connecter avec.
-- **Étudiant** : son emploi du temps (uniquement ses cours) et son historique de présences.
-  Il peut se connecter avec son mot de passe ou avec son empreinte.
+- **Enseignant** : suivre l'appel des cours du jour, choisir sa politique de retard.
+- **Étudiant** : son emploi du temps (uniquement ses cours), son historique de présences et sa lettre.
 
-Connexion par empreinte (tous les rôles) : hors cours, le doigt suffit ; pendant un appel, il faut
-d'abord écrire son identifiant (le doigt ne connecte que cette personne et compte aussi pour le pointage).
+Connexion au site par empreinte (tous les rôles) : écrire son identifiant, cliquer sur le bouton, puis
+glisser son doigt sur la borne.
+
+## Base de données MariaDB
+
+- Base `presences`, utilisateur `presences` (mot de passe aléatoire dans `~/sae502/.db_mariadb`).
+- `basedb.py` donne au site la même interface que `sqlite3` (requêtes avec `?`, lignes `r["nom"]`).
+- Tables : `etudiant` (avec `lettre`, `modele` = empreinte du lecteur IBM), `utilisateur`, `seance`, `groupe`,
+  `appel`, `pointage`, `controle`, `controle_pointage`, `lecteur_etat`, `lecteur_demande`,
+  `lecteur_evenement`, `journal`. Dates en texte ISO (`2026-12-04T08:00:00`).
+- Consulter : `sudo mariadb presences -e "SELECT nom, prenom, groupe, lettre, modele_le FROM etudiant"`.
 
 ## API de la borne
 
@@ -49,19 +72,23 @@ Le serveur expose une API JSON sur `http://192.168.41.10:5000/api/lecteur/…`. 
 
 | Route | La borne envoie | Le serveur répond |
 | --- | --- | --- |
-| `/api/lecteur/synchro` (chaque seconde) | `{"capteur": true, "message": "", "en_attente": 0}` | `{"appel_en_cours": true, "message": "Appel en cours : …", "demande": null \| {"id", "type", "identifiant", "positions_prises"}}` |
-| `/api/lecteur/lecture` (doigt posé) | `{"position": 12, "age": 0}` (position -1 = inconnue ; age = secondes depuis la lecture) | `{"type": "present" \| "retard" \| "controle" \| "deja" \| "refus" \| "inconnu" \| "hors_appel", "message", "horodatage"}` |
-| `/api/lecteur/demande/<id>/etape` | `{"message": "Pose le doigt…"}` ou `{}` | `{"continuer": true}` (false = annulée depuis le site) |
-| `/api/lecteur/demande/<id>/fin` | `{"statut": "ok", "position": 12, "deja": false}` ou `{"statut": "echec" \| "expire", "message"}` | `{"statut", "message", "effacer": position à effacer du capteur ou null}` |
+| `/api/lecteur/synchro` (chaque seconde) | `{"capteur": true, "empreinte": true, "message": "", "en_attente": 0, "occupe": false}` | `{"appel_en_cours": true, "message": "Appel en cours : …", "demande": null \| {…}}` |
+| `/api/lecteur/identite` (lettre tapée) | `{"lettre": "a"}` | `{"ok": true, "nom", "prenom", "modele": base64}` ou `{"ok": false, "message"}` |
+| `/api/lecteur/lecture` (doigt vérifié) | `{"lettre": "a", "correspond": true, "age": 0}` | `{"type": "present" \| "retard" \| "controle" \| "deja" \| "refus" \| "doigt_refuse" \| "inconnu" \| "hors_appel", "message", "horodatage"}` |
+| `/api/lecteur/demande/<id>/etape` | `{"message": "Glisse le doigt…"}` ou `{}` | `{"continuer": true}` (false = annulée depuis le site) |
+| `/api/lecteur/demande/<id>/fin` | `{"statut": "ok", "modele": base64}` (enregistrement) ou `{"statut": "ok", "correspond": true}` (connexion) ou `{"statut": "echec" \| "expire", "message"}` | `{"statut", "message"}` |
 
 Exemple depuis n'importe quel poste du réseau :
 
 ```bash
 curl -X POST -H "Content-Type: application/json" -H "X-Cle-Lecteur: $(cat ~/sae502/.cle_lecteur)" \
-     -d '{"capteur": false}' http://192.168.41.10:5000/api/lecteur/synchro
+     -d '{"capteur": true}' http://192.168.41.10:5000/api/lecteur/synchro
 ```
 
 ## Installation
+
+Les deux Pi doivent avoir Internet : sur le réseau de l'IUT, seules les adresses données par DHCP
+sortent. Garder le DHCP **et** l'adresse fixe (`nmcli con mod netplan-eth0 ipv4.method auto`).
 
 **Sur les deux Pi** (une seule fois) :
 
@@ -78,16 +105,18 @@ python3 -m venv venv
 **Serveur (192.168.41.10)** :
 
 ```bash
-cd ~/sae502 && source venv/bin/activate && pip install -r requirements.txt
-python creer_admin.py            # si aucun compte administrateur n'existe encore
-bash installer_services.sh       # site au démarrage du Pi
-cat ~/sae502/.cle_lecteur        # clé à donner à la borne (créée au premier démarrage du site)
+bash ~/sae502/installer_mariadb.sh     # MariaDB + base + reprise de l'ancienne presences.db s'il y en a une
+bash ~/sae502/installer_services.sh    # site au démarrage du Pi
+cd ~/sae502 && venv/bin/python creer_admin.py   # si aucun compte administrateur n'existe encore
+cat ~/sae502/.cle_lecteur              # clé à donner à la borne
 ```
 
-**Borne (192.168.41.11)**, capteur branché en USB :
+**Borne (192.168.41.11)**, lecteur IBM, écran et clavier branchés :
 
 ```bash
-bash ~/sae502/installer_borne.sh http://192.168.41.10:5000 <clé>
+bash ~/sae502/installer_borne.sh http://192.168.41.10:5000 <clé>          # lettre + empreinte (lecteur IBM)
+bash ~/sae502/installer_borne.sh http://192.168.41.10:5000 <clé> aucun    # lettre seule, sans lecteur (test)
+sudo reboot                                                               # l'écran s'ouvre en plein écran
 ```
 
 ## Mise à jour (sur chaque Pi)
@@ -101,19 +130,24 @@ bash ~/sae502/maj.sh
 - Serveur : `systemctl --user status presences-web --no-pager -n 20`
 - Borne : `systemctl --user status presences-borne --no-pager -n 20`
 - État de la borne vu par le serveur : page **Admin → Borne**.
-- La borne utilise `/dev/ttyUSB0` (variable `LECTEUR_PORT` dans `borne.env`).
+- Écran de la borne : `http://127.0.0.1:8080` sur la borne (Alt+F4 pour quitter le plein écran).
 - « Le serveur refuse la clé » : relancer `installer_borne.sh` avec la clé de **Admin → Borne**.
+- Tester le lecteur IBM : `/usr/bin/python3 ~/sae502/test_lecteur_ibm.py info`.
 
 ## Sécurité en place
 
 - Mots de passe hachés, accès par rôle, jeton CSRF, cookie de session HttpOnly / SameSite.
-- Blocage 5 minutes après 5 échecs de connexion sur un identifiant.
+- Blocage 5 minutes après 5 échecs de connexion sur un identifiant ; pause de 30 s après 5 échecs à la borne.
 - API de la borne protégée par une clé secrète (comparaison à temps constant), régénérable.
-- Journal horodaté : connexions, appels, corrections, exports, comptes.
-- L'empreinte reste dans le capteur : la base ne stocke que son numéro de position.
-- `presences.db`, `.secret_key`, `.cle_lecteur`, `borne.env` ne sont jamais envoyés sur GitHub (`.gitignore`).
+- L'écran de la borne n'écoute que sur la borne elle-même (`127.0.0.1`).
+- Base MariaDB accessible seulement depuis le serveur (`localhost`), avec son propre utilisateur.
+- Journal horodaté : connexions, appels, corrections, exports, comptes, lettres, empreintes.
+- `.db_mariadb`, `.secret_key`, `.cle_lecteur`, `borne.env` ne sont jamais envoyés sur GitHub (`.gitignore`).
 
 ## Limites (prototype)
 
-Serveur Flask en HTTP sur le réseau local : la clé de la borne et les sessions circulent en clair.
-Pour une mise en production, passer en HTTPS (gunicorn + nginx) et sur une base MariaDB / PostgreSQL.
+- L'empreinte n'est pas lisible : c'est un modèle opaque du lecteur UPEK, qui ne sert qu'avec ce lecteur.
+- 26 personnes au maximum (une lettre chacune) : assez pour la démonstration. Pour une promo entière,
+  un lecteur qui sait identifier seul (comme l'ancien module série) permettrait de se passer de la lettre.
+- Serveur Flask en HTTP sur le réseau local : la clé de la borne et les sessions circulent en clair.
+  Pour une mise en production, passer en HTTPS (gunicorn + nginx).
