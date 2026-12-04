@@ -2,4 +2,7 @@ venv/
 __pycache__/
 presences.db
 .secret_key
+.cle_lecteur
+borne.env
+file_attente.json
 *.csv

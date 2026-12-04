@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block titre %}Borne d'empreintes{% endblock %}
+{% block contenu %}
+<h1>Borne d'empreintes</h1>
+<p class="lecteur-etat {{ 'ok' if lecteur.connecte else 'ko' }}">
+  <span class="pastille"></span> {{ lecteur.message }}
+</p>
+<section class="carte">
+  <h2>État</h2>
+  <div class="defile"><table>
+    <tbody>
+      <tr><th>Dernier contact</th><td>{{ lecteur.maj|date }} {{ lecteur.maj|heure if lecteur.maj else 'jamais' }}</td></tr>
+      <tr><th>Adresse de la borne</th><td>{{ lecteur.adresse or '—' }}</td></tr>
+      <tr><th>Capteur</th><td>{{ 'connecté' if lecteur.connecte else 'non connecté' }}</td></tr>
+      <tr><th>Pointages en attente sur la borne</th><td>{{ lecteur.en_attente }}</td></tr>
+    </tbody>
+  </table></div>
+</section>
+<section class="carte">
+  <h2>Installer ou reconfigurer la borne</h2>
+  <p class="aide">La borne (2e Raspberry Pi, avec le capteur) envoie chaque doigt posé à ce serveur par l'API
+    <code>/api/lecteur/…</code>, avec la clé ci-dessous. Sur la borne, après avoir cloné le projet :</p>
+  <pre><code>bash ~/sae502/installer_borne.sh {{ serveur }} &lt;clé&gt;</code></pre>
+  <details>
+    <summary>Afficher la clé de la borne</summary>
+    <p><code>{{ cle }}</code></p>
+  </details>
+  <form method="post" class="ligne">
+    <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <button type="submit" class="danger">Créer une nouvelle clé</button>
+    <span class="aide">L'ancienne ne marchera plus : il faudra relancer l'installation sur la borne avec la nouvelle.</span>
+  </form>
+</section>
+{% endblock %}

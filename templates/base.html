@@ -20,6 +20,7 @@
       <a href="{{ url_for('admin_groupes') }}">Groupes</a>
       <a href="{{ url_for('admin_comptes') }}">Comptes</a>
       <a href="{{ url_for('admin_import') }}">Import ADE</a>
+      <a href="{{ url_for('admin_borne') }}">Borne</a>
       <a href="{{ url_for('admin_journal') }}">Journal</a>
     {% elif session.role == 'enseignant' %}
       <a href="{{ url_for('appel_liste') }}">Appel</a>

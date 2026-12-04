@@ -1,6 +1,7 @@
 #!/bin/bash
-# À lancer UNE fois sur le Pi : bash ~/sae502/installer_services.sh
-# Installe le site web et le lecteur d'empreintes comme services qui démarrent seuls au boot.
+# À lancer UNE fois sur le SERVEUR : bash ~/sae502/installer_services.sh
+# Installe le site web comme service qui démarre seul au boot. Le capteur est sur la borne
+# (2e Raspberry Pi) : voir installer_borne.sh.
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 UNITES="$HOME/.config/systemd/user"
@@ -8,7 +9,7 @@ mkdir -p "$UNITES"
 
 cat > "$UNITES/presences-web.service" <<UNIT
 [Unit]
-Description=Plateforme de présences (site web)
+Description=Plateforme de présences (site web + API de la borne)
 After=network-online.target
 
 [Service]
@@ -22,32 +23,17 @@ RestartSec=3
 WantedBy=default.target
 UNIT
 
-cat > "$UNITES/presences-lecteur.service" <<UNIT
-[Unit]
-Description=Lecteur d'empreintes (pointage pendant l'appel)
-After=presences-web.service
-
-[Service]
-WorkingDirectory=$DIR
-Environment=PYTHONUNBUFFERED=1
-ExecStart=$DIR/venv/bin/python $DIR/lecteur.py
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-UNIT
-
-# Arrête les anciens lancements manuels (flask en nohup, pointage.py)
+# Ancienne version (capteur branché sur le serveur) : le service lecteur n'existe plus
+if systemctl --user is-enabled presences-lecteur.service >/dev/null 2>&1; then
+  systemctl --user disable --now presences-lecteur.service
+fi
 pkill -f "flask --app app run" || true
-pkill -f "pointage.py" || true
 
-# Les services utilisateur continuent sans session ouverte et démarrent au boot
 sudo loginctl enable-linger "$USER"
 systemctl --user daemon-reload
-systemctl --user enable --now presences-web.service presences-lecteur.service
+systemctl --user enable --now presences-web.service
 sleep 3
-systemctl --user --no-pager --lines=0 status presences-web.service presences-lecteur.service | grep -E "presences|Active:"
+systemctl --user --no-pager --lines=0 status presences-web.service | grep -E "presences|Active:"
 echo
 echo "Site : http://$(hostname -I | awk '{print $1}'):5000"
-echo "Journaux du lecteur : journalctl --user -u presences-lecteur -f"
+echo "Clé de la borne : cat $DIR/.cle_lecteur (ou page Admin → Borne)"

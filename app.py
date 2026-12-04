@@ -8,6 +8,7 @@ import io
 import os
 import re
 import secrets
+import time
 import unicodedata
 import sqlite3
 import zlib
@@ -18,6 +19,8 @@ from flask import (Flask, Response, abort, flash, g, jsonify, redirect, render_t
                    request, session, url_for)
 from markupsafe import Markup, escape
 from werkzeug.security import check_password_hash, generate_password_hash
+
+import logique
 
 try:
     from zoneinfo import ZoneInfo
@@ -51,6 +54,19 @@ def charger_cle():
         fd = os.open(chemin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as fh:
             fh.write(secrets.token_hex(32))
+    with open(chemin) as fh:
+        return fh.read().strip()
+
+
+def charger_cle_borne(nouvelle=False):
+    """Clé secrète que la borne envoie dans l'en-tête X-Cle-Lecteur (fichier .cle_lecteur, jamais sur GitHub)."""
+    chemin = os.path.join(BASE, ".cle_lecteur")
+    if nouvelle or not os.path.exists(chemin):
+        tmp = chemin + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(secrets.token_urlsafe(32))
+        os.replace(tmp, chemin)
     with open(chemin) as fh:
         return fh.read().strip()
 
@@ -175,7 +191,7 @@ def colonnes(conn, table):
 
 def init_db():
     conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")  # le site et le service lecteur écrivent en même temps
+    conn.execute("PRAGMA journal_mode=WAL")  # plusieurs requêtes (pages, borne) écrivent en même temps
     conn.executescript(SCHEMA)
     ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'utilisateur'").fetchone()[0]
     if "enseignant" not in ddl:  # ancienne base : on ajoute le rôle enseignant
@@ -191,6 +207,9 @@ def init_db():
     for col, typ in (("utilisateur_id", "INTEGER"), ("identifiant", "TEXT"), ("resultat_utilisateur_id", "INTEGER")):
         if col not in colonnes(conn, "lecteur_demande"):
             conn.execute(f"ALTER TABLE lecteur_demande ADD COLUMN {col} {typ}")
+    for col, typ in (("adresse", "TEXT"), ("en_attente", "INTEGER")):
+        if col not in colonnes(conn, "lecteur_etat"):
+            conn.execute(f"ALTER TABLE lecteur_etat ADD COLUMN {col} {typ}")
     if "enseignant_ade" not in colonnes(conn, "utilisateur"):
         conn.execute("ALTER TABLE utilisateur ADD COLUMN enseignant_ade TEXT")   # nom tel qu'écrit dans ADE
     if "mdp_provisoire" not in colonnes(conn, "utilisateur"):
@@ -274,6 +293,8 @@ def csrf_token():
 
 @app.before_request
 def verifier_csrf():
+    if request.path.startswith("/api/lecteur/"):
+        return   # pas de session : la borne s'authentifie avec sa clé (cle_borne_requise)
     if request.method in ("POST", "PATCH", "PUT", "DELETE"):
         jeton = request.form.get("csrf") or request.headers.get("X-CSRF-Token", "")
         if not jeton or not secrets.compare_digest(jeton, session.get("csrf", "")):
@@ -1078,7 +1099,7 @@ def admin_compte_mdp(uid):
 
 # ---------------------------------------------------------------- appel lancé par l'enseignant
 FERMETURE_AUTO = timedelta(minutes=15)   # l'appel se ferme seul 15 min après la fin du cours
-LECTEUR_HORS_LIGNE = 15                  # secondes sans nouvelles du service lecteur
+LECTEUR_HORS_LIGNE = 15                  # secondes sans nouvelles de la borne
 
 
 AVANCE_APPEL = timedelta(minutes=10)     # l'appel s'ouvre tout seul 10 min avant le début du cours
@@ -1086,18 +1107,9 @@ SEUIL_RETARD_DEFAUT = 10                 # minutes, si l'enseignant n'a rien cho
 
 
 def fermer_appels_expires():
-    """Ferme les appels des cours finis et ouvre tout seul ceux des cours qui commencent
-    (même règle que le service lecteur, pour que la page soit à jour même s'il est arrêté).
-    Un cours dont l'appel a déjà été ouvert puis terminé par l'enseignant n'est pas rouvert."""
-    now = maintenant()
-    db().execute("UPDATE appel SET actif = 0, ferme_le = ?, ferme_par = 'automatique' "
-                 "WHERE actif = 1 AND seance_id IN (SELECT id FROM seance WHERE fin < ?)",
-                 (now.isoformat(), (now - FERMETURE_AUTO).isoformat()))
-    db().execute("INSERT INTO appel (seance_id, ouvert_par, ouvert_le, actif) "
-                 "SELECT s.id, 'automatique', ?, 1 FROM seance s WHERE s.debut <= ? AND s.fin > ? "
-                 "AND NOT EXISTS (SELECT 1 FROM appel a WHERE a.seance_id = s.id)",
-                 (now.isoformat(), (now + AVANCE_APPEL).isoformat(), now.isoformat()))
-    db().commit()
+    """Ferme les appels des cours finis, ouvre tout seul ceux des cours qui commencent et tire les
+    contrôles aléatoires (logique.gerer_appels). Appelé par les pages et à chaque synchro de la borne."""
+    logique.gerer_appels(db())
 
 
 def appels_actifs():
@@ -1109,12 +1121,14 @@ def appels_actifs():
 def etat_lecteur():
     lec = db().execute("SELECT * FROM lecteur_etat WHERE id = 1").fetchone()
     if lec is None:
-        return {"en_ligne": False, "connecte": False,
-                "message": "Le service lecteur n'a jamais démarré sur le Pi."}
+        return {"en_ligne": False, "connecte": False, "maj": None, "adresse": None, "en_attente": 0,
+                "message": "La borne d'empreintes ne s'est encore jamais connectée au serveur."}
     age = (maintenant() - datetime.fromisoformat(lec["maj"])).total_seconds()
     en_ligne = age < LECTEUR_HORS_LIGNE
-    return {"en_ligne": en_ligne, "connecte": en_ligne and bool(lec["connecte"]),
-            "message": lec["message"] if en_ligne else "Service lecteur arrêté sur le Pi."}
+    return {"en_ligne": en_ligne, "connecte": en_ligne and bool(lec["connecte"]), "maj": lec["maj"],
+            "adresse": lec["adresse"], "en_attente": lec["en_attente"] or 0,
+            "message": lec["message"] if en_ligne else
+            f"La borne ne répond plus (dernier contact à {fmt_heure(lec['maj'])})."}
 
 
 @app.route("/appel")
@@ -1213,7 +1227,7 @@ def appel_etat(sid):
 
 
 # ---------------------------------------------------------------- empreintes depuis le site
-# Le capteur n'est ouvert que par le service lecteur (lecteur.py). Le site lui passe des
+# Le capteur est sur la borne (borne.py), qui interroge le serveur par l'API. Le site lui passe des
 # « demandes » par la base : enregistrer une empreinte (admin) ou reconnaître un étudiant
 # qui se connecte. Une seule demande à la fois, et jamais pendant un appel (sinon le doigt
 # posé pour pointer serait pris par la demande).
@@ -1349,7 +1363,7 @@ def login_empreinte_etat(did):
         abort(404)
     if d["statut"] != "ok":
         return jsonify(demande_json(d))
-    # Empreinte reconnue : le service lecteur a trouvé le compte (étudiant, enseignant ou admin).
+    # Empreinte reconnue : le serveur a trouvé le compte (étudiant, enseignant ou admin).
     db().execute("UPDATE lecteur_demande SET statut = 'utilise' WHERE id = ?", (did,))
     u = db().execute("SELECT * FROM utilisateur WHERE id = ?", (d["resultat_utilisateur_id"],)).fetchone()
     if u is None:
@@ -1369,6 +1383,154 @@ def login_empreinte_annuler(did):
     if session.get("demande_connexion") == did:
         annuler_demande(did)
     return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- API de la borne d'empreintes
+# La borne (2e Raspberry Pi, borne.py) n'a que le capteur. Toutes les secondes elle appelle
+# /api/lecteur/synchro ; quand un doigt est posé, elle envoie sa position à /api/lecteur/lecture.
+# Elle s'authentifie avec la clé de .cle_lecteur dans l'en-tête X-Cle-Lecteur. Documentation : README.
+_derniere_gestion = [0.0]
+
+
+def cle_borne_requise(vue):
+    @wraps(vue)
+    def enveloppe(*args, **kwargs):
+        cle = request.headers.get("X-Cle-Lecteur", "")
+        if not cle or not secrets.compare_digest(cle, charger_cle_borne()):
+            return erreur_json("Clé de la borne absente ou incorrecte.", 401)
+        return vue(*args, **kwargs)
+    return enveloppe
+
+
+def donnees_borne():
+    return request.get_json(silent=True) or {}
+
+
+def demande_pour_borne():
+    """Prochaine demande qui a besoin du capteur, marquée « en cours ». Pendant un cours, une connexion
+    n'a pas besoin du capteur en exclusivité : elle attend le doigt de cette personne (logique.connecter_si_attendu)."""
+    appel = bool(appels_actifs())
+    while True:
+        d = db().execute("SELECT * FROM lecteur_demande WHERE statut = 'attente' ORDER BY id LIMIT 1").fetchone()
+        if d is None:
+            return None
+        if not db().execute("UPDATE lecteur_demande SET statut = 'en_cours' WHERE id = ? AND statut = 'attente'",
+                            (d["id"],)).rowcount:
+            continue
+        db().commit()
+        if d["type"] == "connexion" and appel:
+            if d["identifiant"]:
+                db().execute("UPDATE lecteur_demande SET etape = 'Pose ton doigt sur le lecteur' WHERE id = ?", (d["id"],))
+                db().commit()
+            else:
+                logique.terminer(db(), d, "echec", "Un cours est en cours : écris ton identifiant, puis réessaie.")
+            continue
+        return {"id": d["id"], "type": d["type"], "identifiant": d["identifiant"],
+                "positions_prises": logique.positions_prises(db())}
+
+
+@app.route("/api/lecteur/synchro", methods=["POST"])
+@cle_borne_requise
+def api_borne_synchro():
+    """Battement de cœur de la borne : elle dit si son capteur marche, le serveur répond s'il y a
+    un appel en cours (lire les doigts) et lui passe la prochaine demande d'empreinte."""
+    data = donnees_borne()
+    connecte = bool(data.get("capteur"))
+    if time.monotonic() - _derniere_gestion[0] > 5:
+        _derniere_gestion[0] = time.monotonic()
+        fermer_appels_expires()
+    expirer_demandes()
+    logique.expirer_connexions(db())
+    actifs = appels_actifs()
+    demande = demande_pour_borne() if connecte else None
+    now = maintenant()
+    if not connecte:
+        message = str(data.get("message") or "Capteur non détecté sur la borne.")[:200]
+    elif demande:
+        message = "Enregistrement d'empreinte en cours" if demande["type"] == "enrolement" else "Connexion par empreinte en cours"
+    elif actifs:
+        en_controle = any(logique.controle_a(db(), a["seance_id"], now) for a in actifs)
+        message = ("Contrôle de présence en cours : " if en_controle else "Appel en cours : ") + \
+            ", ".join(f"{a['intitule'] or 'cours'} ({a['salle']})" for a in actifs)
+    else:
+        message = "Borne prête, en attente du prochain cours"
+    db().execute("INSERT INTO lecteur_etat (id, maj, connecte, message, adresse, en_attente) VALUES (1, ?, ?, ?, ?, ?) "
+                 "ON CONFLICT(id) DO UPDATE SET maj = excluded.maj, connecte = excluded.connecte, "
+                 "message = excluded.message, adresse = excluded.adresse, en_attente = excluded.en_attente",
+                 (now.isoformat(), int(connecte), message, request.remote_addr, int(data.get("en_attente") or 0)))
+    db().commit()
+    return jsonify(appel_en_cours=bool(actifs), message=message, demande=demande, heure=now.isoformat())
+
+
+@app.route("/api/lecteur/lecture", methods=["POST"])
+@cle_borne_requise
+def api_borne_lecture():
+    """Un doigt posé : {"position": n° dans le capteur (-1 si inconnu), "age": secondes depuis la lecture}.
+    `age` permet de rattraper les pointages gardés par la borne pendant une coupure du serveur."""
+    data = donnees_borne()
+    try:
+        position = int(data.get("position"))
+        age = max(0, min(int(data.get("age") or 0), 12 * 3600))
+    except (TypeError, ValueError):
+        return erreur_json("Champs position (entier) et age (secondes) attendus.")
+    quand = maintenant() - timedelta(seconds=age)
+    if age < 30:
+        logique.connecter_si_attendu(db(), position)
+    type_, message = logique.pointer(db(), position, quand)
+    return jsonify(type=type_, message=message, horodatage=quand.isoformat())
+
+
+@app.route("/api/lecteur/demande/<int:did>/etape", methods=["POST"])
+@cle_borne_requise
+def api_borne_etape(did):
+    """Avancement d'une demande ({"message": …}, ou rien pour savoir seulement si elle est toujours active)."""
+    message = donnees_borne().get("message")
+    if message:
+        db().execute("UPDATE lecteur_demande SET etape = ? WHERE id = ? AND statut = 'en_cours'", (str(message)[:200], did))
+        db().commit()
+    d = db().execute("SELECT statut FROM lecteur_demande WHERE id = ?", (did,)).fetchone()
+    return jsonify(continuer=bool(d and d["statut"] == "en_cours"))
+
+
+@app.route("/api/lecteur/demande/<int:did>/fin", methods=["POST"])
+@cle_borne_requise
+def api_borne_fin(did):
+    """Fin d'une demande : {"statut": "ok" | "echec" | "expire", "message"?, "position"?, "deja"?}.
+    Réponse pour un enregistrement : {"statut", "message", "effacer": position à effacer du capteur ou null}."""
+    data = donnees_borne()
+    d = db().execute("SELECT * FROM lecteur_demande WHERE id = ?", (did,)).fetchone()
+    if d is None:
+        return erreur_json("Demande introuvable.", 404)
+    if d["statut"] != "en_cours":
+        return jsonify(statut=d["statut"], message=d["etape"], effacer=None)
+    statut = data.get("statut")
+    if statut == "ok":
+        try:
+            position = int(data.get("position"))
+        except (TypeError, ValueError):
+            return erreur_json("Champ position (entier) attendu.")
+        if d["type"] == "enrolement":
+            statut, message, effacer = logique.finir_enrolement(db(), d, position, bool(data.get("deja")))
+            return jsonify(statut=statut, message=message, effacer=effacer)
+        statut, message = logique.finir_connexion(db(), d, position)
+        return jsonify(statut=statut, message=message, effacer=None)
+    message = str(data.get("message") or ("Temps écoulé : aucun doigt détecté." if statut == "expire"
+                                          else "Erreur de la borne, réessaie."))[:200]
+    logique.terminer(db(), d, "expire" if statut == "expire" else "echec", message)
+    return jsonify(statut=statut, message=message, effacer=None)
+
+
+@app.route("/admin/borne", methods=["GET", "POST"])
+@connexion_requise("admin")
+def admin_borne():
+    if request.method == "POST":
+        charger_cle_borne(nouvelle=True)
+        journaliser("nouvelle_cle_borne")
+        db().commit()
+        flash("Nouvelle clé créée : la borne est refusée tant que tu ne lui as pas donné cette clé.", "ok")
+        return redirect(url_for("admin_borne"))
+    return render_template("admin_borne.html", lecteur=etat_lecteur(), cle=charger_cle_borne(),
+                           serveur=request.host_url.rstrip("/"))
 
 
 @app.route("/admin/journal")
@@ -1468,3 +1630,4 @@ def trop_gros(_e):
 
 
 init_db()
+charger_cle_borne()   # crée .cle_lecteur au premier démarrage

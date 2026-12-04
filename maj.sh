@@ -1,19 +1,30 @@
 #!/bin/bash
-# Met à jour la plateforme depuis GitHub et relance les services.
-# Usage (sur le Pi) : bash ~/sae502/maj.sh
+# Met à jour depuis GitHub et relance ce qui tourne sur CE Pi (serveur et/ou borne).
+# Usage : bash ~/sae502/maj.sh
 set -e
 cd "$(dirname "$0")"
 git pull --ff-only
 source venv/bin/activate
-pip install -q -r requirements.txt
+systemctl --user daemon-reload
+
 if systemctl --user is-enabled presences-web.service >/dev/null 2>&1; then
-  systemctl --user daemon-reload
-  systemctl --user restart presences-web.service presences-lecteur.service
-else
-  echo "Services pas encore installés : lance une fois  bash installer_services.sh"
-  pkill -f "flask --app app run" || true
-  nohup flask --app app run --host 0.0.0.0 --port 5000 > web.log 2>&1 &
+  pip install -q -r requirements.txt
+  # Ancienne version : le capteur était sur le serveur. Il est maintenant sur la borne.
+  if systemctl --user is-enabled presences-lecteur.service >/dev/null 2>&1; then
+    systemctl --user disable --now presences-lecteur.service
+    echo "Ancien service lecteur arrêté : le capteur se branche maintenant sur la borne."
+  fi
+  systemctl --user restart presences-web.service
+  echo "Serveur relancé : http://$(hostname -I | awk '{print $1}'):5000"
+fi
+if systemctl --user is-enabled presences-borne.service >/dev/null 2>&1; then
+  pip install -q pyfingerprint
+  systemctl --user restart presences-borne.service
+  echo "Borne relancée."
+fi
+if ! systemctl --user is-enabled presences-web.service >/dev/null 2>&1 \
+   && ! systemctl --user is-enabled presences-borne.service >/dev/null 2>&1; then
+  echo "Rien d'installé ici : serveur → bash installer_services.sh ; borne → bash installer_borne.sh …"
 fi
 sleep 2
-echo "Plateforme à jour : $(git log -1 --format='%h %s')"
-echo "Adresse : http://$(hostname -I | awk '{print $1}'):5000"
+echo "Version : $(git log -1 --format='%h %s')"
